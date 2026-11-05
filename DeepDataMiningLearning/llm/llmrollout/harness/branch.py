@@ -6,6 +6,8 @@ to recover from:
   trunc   the user message that follows a turn cut off at max_tokens (cptool_env.TRUNCATED_MSG)
   error   the tool results of a turn whose bash output shows a failure (traceback, error, FAIL, a mismatch)
   stop    everything before the final assistant message of a rollout that stopped by itself with a wrong file
+  stuck   where an online-graded rollout got stuck half-correct (cptool_env BudgetConfig.stuck_after_tokens records
+          agent_stuck); taken from every rollout, solved ones too, so "continue" and "branch" start from the same state
 Each state is replayed in a fresh sandbox: every tool call of the prefix is executed again in order (outputs
 discarded), which rebuilds /work and the agent's tool state; then the agent continues from the prefix messages with
 the remaining output budget (98,304 minus the prefix's assistant tokens, counted with the model's tokenizer as the
@@ -18,7 +20,7 @@ chat template renders them). The continuation is graded on all hidden tests like
           run dirs: harness outputs with K >= 2 (<dir>/<instance>/rollout_<k>/) or K = 1 (<dir>/<instance>/)
           --tokenizer: the model whose tokens the budget counts
           --budget: the harness's output_token_budget (65,536 for configs/cptool-api.yaml)
-          --kinds: state kinds to keep (stop states rescued 0 of 304 in an earlier search, so trunc,error)
+          --kinds: state kinds to keep (stop states rescued 0 of 304 in an earlier search, so trunc,error; or stuck)
           --limit: keep the first N states (in order of the run dirs and instances)
   run     --states states.jsonl --out results.jsonl -m 4 -w 48 [-c configs/cptool-api.yaml]
           appends one line per continuation; states already in --out are skipped (resumable)
@@ -89,8 +91,10 @@ def cmd_states(a):
     rows = {json.loads(l)["instance_id"]: json.loads(l) for f in a.rows for l in open(f)}
     keep = set(open(a.problems).read().split()) if a.problems else None
     n, kinds, out = Counter(), Counter(), open(a.out, "w")
+    stuck_only = a.kinds == {"stuck"}
     failed = [r for r in load_rollouts(a.run_dirs, keep)
-              if not r["reward"].get("resolved") and (keep is None or r["instance_id"] in keep)]
+              if (r["reward"].get("agent_stuck") if stuck_only else not r["reward"].get("resolved"))
+              and (keep is None or r["instance_id"] in keep)]
     if a.best_per_problem:  # branch only from the failed rollouts that came closest (best fraction of tests)
         by = {}
         for r in failed:
@@ -101,7 +105,10 @@ def cmd_states(a):
         n["failed rollouts"] += 1
         msgs = r["messages"]
         used = [len(tok.encode(render_assistant(m)).ids) if m["role"] == "assistant" else 0 for m in msgs]
-        pts = [p for p in branch_points(msgs, r["exit"], bool(r["reward"].get("no_file"))) if p[0] in a.kinds]
+        pts = branch_points(msgs, r["exit"], bool(r["reward"].get("no_file"))) if not r["reward"].get("resolved") else []
+        if r["reward"].get("agent_stuck"):
+            pts = sorted(pts + [("stuck", r["reward"]["agent_stuck"]["prefix_len"])], key=lambda p: p[1])
+        pts = [p for p in pts if p[0] in a.kinds]
         # one state per kind, earliest first, and only where enough budget is left to recover
         seen, chosen = set(), []
         for kind, L in pts:
@@ -117,7 +124,8 @@ def cmd_states(a):
             out.write(json.dumps({"state_id": sid, "kind": kind, "instance": rows[r["instance_id"]],
                                   "prefix": msgs[:L], "prefix_output_tokens": spent, "src": r["dir"],
                                   "src_frac": r["reward"].get("frac"), "src_no_file": r["reward"].get("no_file"),
-                                  "src_exit": r["exit"].split(" - ")[0]}) + "\n")
+                                  "src_exit": r["exit"].split(" - ")[0],
+                                  "src_resolved": bool(r["reward"].get("resolved"))}) + "\n")
             kinds[kind] += 1
             n["states"] += 1
             if a.limit and n["states"] >= a.limit:
@@ -140,6 +148,7 @@ def continue_one(state, k, config, out_path):
         env.setup_environment()
         agent_cfg = dict(config["agent"]); agent_type = agent_cfg.pop("type")
         agent_cfg["prefix_output_tokens"] = state["prefix_output_tokens"]
+        agent_cfg["stuck_after_tokens"] = 0  # a continuation does not record branch points of its own
         model = get_model(config=copy.deepcopy(config["model"]))
         agent = make_agent(agent_type, model, env.env, **agent_cfg)
         prefix = copy.deepcopy(state["prefix"])
@@ -153,6 +162,9 @@ def continue_one(state, k, config, out_path):
         agent.messages = prefix
         agent._steps_taken = sum(m["role"] == "assistant" for m in prefix)
         agent.extra_template_vars["task"] = state["instance"]["problem_statement"]
+        online = getattr(agent, "online_check", None)
+        if callable(online):
+            online()  # grade the replayed file: the start of the continuation's curve
         status = "Idle"
         while True:  # BaseAgent.run without the priming messages
             try:
@@ -166,8 +178,13 @@ def continue_one(state, k, config, out_path):
         close = getattr(agent, "close", None)
         if callable(close):
             close()
+        restore = getattr(agent, "restore_best", None)
+        if callable(restore):
+            restore()
+        env.attach_rollout(agent=agent)  # agent stats (curve, harness events) go into the reward extras
         reward, _, extra = env.calculate_reward()
         rec.update(reward=reward, frac=extra.get("frac"), no_file=extra.get("no_file"), exit=status,
+                   curve=extra.get("agent_curve"), restored_best=extra.get("agent_restored_best"),
                    replay_fail=replay_fail, out_tokens=agent.model.token_stats.output_tokens if hasattr(agent.model, "token_stats") else None,
                    continuation=agent.messages[len(state["prefix"]):])
     except Exception as e:

@@ -1,0 +1,34 @@
+# Does branching beat independent re-runs at the same token budget? Flash-Next, one H200, medium problems (solved by
+# some but not all of 6 earlier independent rollouts). One run gives the three strategies, paired:
+#   A  independent re-runs: the 6 earlier rollouts per problem (on disk; tools/branch_vs_rerun.py reads them)
+#   B  re-runs with online grading (harness/configs/cptool-online.yaml): stop at the first version that passes every
+#      hidden test, keep the best version; k rollouts per problem (workload agent)
+#   C  B, but a rollout that gets stuck half-correct (best fraction in [0.5, 1), no gain for 3 turns, past 24K output
+#      tokens) stops there and its remaining budget goes to m branches from that state (workload branch, states from
+#      this variant's agent run). The B rollout's own continuation from the same state is the "continue" control.
+# tools/branch_vs_rerun.py then compares P(problem solved) and solves per million output tokens at equal tokens.
+#   python -m llmrollout -c llmrollout/configs/flashnext_branch_vs_rerun.yaml --site llmrollout/configs/sites/h200_shared.yaml \
+#       server.gpu=6 agent.rows=medium78.jsonl
+defaults: [base.yaml]
+name: flashnext_branch_vs_rerun
+workloads: [agent, branch]
+server:
+  mtp: 0
+  max_running: 64
+  mem_fraction: 0.92
+  schedule_policy: lpm                             # returning episodes (long cached prefix) are admitted first
+patch: {branch_slots: true, episode_ttl_s: 30}     # the best agent configuration (benchmark/h200/flashnext_agent)
+agent:
+  workers: 32
+  k: 4
+  judges: 16                                       # online grading adds a grade per changed answer file
+  harness_config: harness/configs/cptool-online.yaml
+branch:
+  from_agent: true
+  kinds: stuck
+  m: 2
+  workers: 32
+  judges: 16
+  harness_config: harness/configs/cptool-online.yaml
+variants:
+  - {label: online}

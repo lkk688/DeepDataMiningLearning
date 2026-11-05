@@ -1,0 +1,52 @@
+# cptool harness with online grading (equal-budget experiment, configs/flashnext_branch_vs_rerun.yaml): as
+# cptool-api.yaml, plus the harness grades /work/solution.py on the hidden tests after every step in which it changed
+# (the reward oracle; the model never sees it), and
+#   - stop_on_pass: the rollout ends (exit SolvedEarly) at the first version that passes every test;
+#   - keep_best: at the end, the best-graded version is put back if the final file grades lower;
+#   - stuck_*: the first point past 24,576 output tokens where the best fraction is in [0.5, 1) and has not improved
+#     for 3 turns is recorded (agent_stuck) as a branch point; the rollout goes on. 24-40K tokens in with 0.5-1 of the
+#     tests passing, 13-30% of earlier Flash-Next rollouts ended solved (harness/snapshot.py curves).
+# The curve [turn, output tokens, frac, sha1] of every rollout goes to reward_extra_info.json (agent_curve).
+use_dataset_env: true
+
+agent:
+  type: budget-mimocode
+  output_token_budget: 65536
+  wall_clock_limit: 10800
+  tools:
+    - tool: bash
+      config:
+        timeout: 60
+        max_timeout: 120
+    - tool: read
+    - tool: write
+    - tool: edit
+    - tool: grep
+    - tool: glob
+  step_limit: 60
+  online_grade: true
+  stop_on_pass: true
+  keep_best: true
+  stuck_after_tokens: 24576
+  stuck_lo: 0.5
+  stuck_turns: 3
+
+environment:
+  cwd: "/work"
+  timeout: 120
+  environment_class: cptool_env.KillOnTimeoutDockerEnvironment
+  run_args: ["--network=none", "--cpus=2", "--memory=4g", "--memory-swap=4g", "--pids-limit=512", "--label=agentrl.sandbox=cptool-p4"]
+  anti_hack_cleanup: false
+  git_leak_prevention: none
+
+model:
+  model_name: "${MIMOAGENT_MODEL_NAME}"
+  protocol: chat
+  model_kwargs:
+    base_url: "${OPENAI_BASE_URL}"
+    api_key: "${OPENAI_API_KEY}"
+    temperature: 1.0
+    top_p: 0.95
+    max_tokens: 8192
+    timeout: 1800
+    max_retries: 3

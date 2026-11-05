@@ -169,7 +169,13 @@ class BranchSpec:
     # harness/branch.py: continue earlier failed agent episodes from their failure states (a turn cut off at the
     # length limit, or a bash error), m branches per state, each replayed in a fresh sandbox. Branches of a state share
     # its whole prefix (often 20-50K tokens), and each continues for many tool turns: the branched-rollout load.
-    states: str = ""                                  # states JSONL (harness/branch.py states ...); required
+    states: str = ""                                  # states JSONL (harness/branch.py states ...); or from_agent
+    # true: build the states from this variant's agent run (agent_<label>/) right before branching, e.g. the stuck
+    # points that online grading recorded (harness/configs/cptool-online.yaml)
+    from_agent: bool = False
+    kinds: str = "stuck"                              # state kinds taken with from_agent (trunc,error,stop,stuck)
+    min_left: int = 16384                             # skip states with less output budget left than this
+    budget: int = 65536                               # the harness's output_token_budget
     m: int = 4                                        # branches per state
     workers: int = 32                                 # continuations at a time (the m branches of a state run together)
     harness_config: str = ""                          # "" = harness/configs/cptool-api.yaml
@@ -264,8 +270,11 @@ def validate(spec: Spec) -> None:
         raise ValueError("patch.* applies to SGLang only")
     if spec.patch.episode_ttl_s and s.schedule_policy != "lpm":
         raise ValueError("patch.episode_ttl_s needs server.schedule_policy: lpm (returning episodes first)")
-    if "branch" in spec.workloads and not spec.branch.states:
-        raise ValueError("workload branch needs branch.states (harness/branch.py states ...)")
+    if "branch" in spec.workloads and not spec.branch.states and not spec.branch.from_agent:
+        raise ValueError("workload branch needs branch.states (harness/branch.py states ...) or branch.from_agent")
+    w = spec.workloads
+    if spec.branch.from_agent and not ("agent" in w and "branch" in w and w.index("agent") < w.index("branch")):
+        raise ValueError("branch.from_agent needs the workloads agent, then branch")
     if spec.gate.enabled and not {"agent", "branch"} & set(spec.workloads):
         raise ValueError("gate.enabled only applies to the agent and branch workloads")
 

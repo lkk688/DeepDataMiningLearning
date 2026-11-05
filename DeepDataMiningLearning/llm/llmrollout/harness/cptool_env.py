@@ -141,6 +141,8 @@ class CPToolEnvironment(DatasetEnvironment):
         return "agentrl/py-judge:0"
 
     def _setup_dataset_specific(self) -> None:
+        # the agent gets the base environment only; online grading (BudgetConfig.online_grade) reads the problem here
+        self.env.cptool_instance = self.instance
         self.execute(f"mkdir -p {WORK}/examples")
         self.copy_text_to(self.instance["statement"], f"{WORK}/problem.md")
         pub = self.instance.get("public_tests") or []
@@ -188,10 +190,13 @@ def agent_stats(agent) -> dict:
         out = out_tokens(agent.model) + int(getattr(agent.config, "prefix_output_tokens", 0) or 0)
     except Exception:  # noqa: BLE001 - stats are diagnostic only
         out = None
-    return {"agent_turns": sum(m.get("role") == "assistant" for m in getattr(agent, "messages", [])),
-            "agent_truncated_turns": int(getattr(agent, "n_truncated_turns", 0)),
-            "agent_output_tokens": out,
-            "agent_harness_events": list(getattr(agent, "harness_events", []) or [])}
+    stats = {"agent_turns": sum(m.get("role") == "assistant" for m in getattr(agent, "messages", [])),
+             "agent_truncated_turns": int(getattr(agent, "n_truncated_turns", 0)),
+             "agent_output_tokens": out,
+             "agent_harness_events": list(getattr(agent, "harness_events", []) or [])}
+    if getattr(agent, "_online", False):  # online grading: the curve, the stuck point, whether the best was put back
+        stats.update(agent_curve=agent.curve, agent_stuck=agent.stuck, agent_restored_best=agent.restored_best)
+    return stats
 
 
 def _grade_remote(url, set_, pid, code, budget=90, tries=3):
@@ -301,6 +306,21 @@ def make_budget_agent_class():
         # --- context options (P4 harness screen; off = the full history, as the model was trained) ---
         history_window: int = 0          # >0: the model sees system + task + a state message + the last N turns
         keep_reasoning_last: int = -1    # >=0: reasoning_content only in the last K assistant turns of the view
+        # --- online grading (equal-budget experiment). The harness grades /work/solution.py on the hidden tests after
+        # every step in which it changed: the reward oracle of RL data generation, never shown to the model. Any of
+        # the options below turns grading on; the curve [turn, output tokens, frac, sha1] goes to agent_curve.
+        online_grade: bool = False
+        stop_on_pass: bool = False       # end the rollout (exit SolvedEarly) at the first version that passes every test
+        keep_best: bool = False          # at the end, put back the best-graded version if the final file is worse
+        # >0: record the first point (agent_stuck: prefix length, tokens, best frac) past this many output tokens where
+        # the best fraction is in [stuck_lo, 1) and has not improved for stuck_turns turns: a branch point
+        # (branch.py states --kinds stuck). The rollout itself goes on.
+        stuck_after_tokens: int = 0
+        stuck_lo: float = 0.5
+        stuck_turns: int = 3
+
+    class SolvedEarly(TerminatingException):
+        """The answer file passes every hidden test (stop_on_pass)."""
 
     class BudgetMimocodeAgent(MimocodeAgent):
         """mimocode-agent with a cumulative output-token budget per rollout (+ optional harness-plus options)."""
@@ -314,6 +334,12 @@ def make_budget_agent_class():
             self._repeat_key, self._repeat_n, self._reviews, self._readouts_done = None, 0, 0, set()
             self.harness_events: list = []
             self._t0 = time.monotonic()
+            self._online = bool(c.online_grade or c.stop_on_pass or c.keep_best or c.stuck_after_tokens)
+            self._grades: dict = {}      # sha1 -> {"frac", "resolved", "code"}; a version is graded once
+            self._cur_sha, self._best_sha, self._best_turn, self._solved = None, None, 0, False
+            self.curve: list = []
+            self.stuck: dict | None = None
+            self.restored_best = False
 
         def _used(self):
             return out_tokens(self.model) + self.config.prefix_output_tokens
@@ -353,7 +379,79 @@ def make_budget_agent_class():
             """Record a harness event (shows up in reward_extra_info.json agent_harness_events)."""
             self.harness_events.append(str(event)[:80])
 
+        # --- online grading ---
+        def _turns(self) -> int:
+            return sum(m.get("role") == "assistant" for m in self.messages)
+
+        def _read_answer(self) -> bytes:
+            import base64
+            out = self.sandbox_exec(f"test -f {WORK}/solution.py && base64 {WORK}/solution.py || echo __NOFILE__",
+                                    timeout=120)["output"]
+            return b"" if "__NOFILE__" in out else base64.b64decode("".join(out.split()))
+
+        def online_check(self) -> None:
+            """Grade the answer file if it changed since the last check (one sha1sum per step), extend the curve, and
+            update the best version, the stuck point and the stop flag. The instance comes from CPToolEnvironment,
+            which attaches it to the sandbox; without it (verl's remote env) this is a no-op."""
+            inst = getattr(self.env, "cptool_instance", None)
+            if not self._online or inst is None:
+                return
+            out = self.sandbox_exec(f"sha1sum {WORK}/solution.py 2>/dev/null || echo __NOFILE__", timeout=60)["output"]
+            sha = "" if "__NOFILE__" in out or not out.strip() else out.split()[0]
+            c, turn = self.config, self._turns()
+            if sha != self._cur_sha:
+                if sha not in self._grades:
+                    code = self._read_answer() if sha else b""
+                    rw, _, extra = grade_solution(inst["cp_set"], inst["cp_id"], code, inst.get("func_name"))
+                    if extra.get("error_category"):  # judge fault: not a grade, try again after the next step
+                        self.mark("online_grade_infra")
+                        return
+                    self._grades[sha] = {"frac": float(extra.get("frac") or 0.0), "resolved": rw == 1.0, "code": code}
+                self._cur_sha = sha
+                g = self._grades[sha]
+                self.curve.append([turn, self._used(), round(g["frac"], 4), sha[:12]])
+                if self._best_sha is None or g["frac"] > self._grades[self._best_sha]["frac"]:
+                    self._best_sha, self._best_turn = sha, turn
+                if g["resolved"] and c.stop_on_pass and not self._solved:
+                    self._solved = True
+                    self.mark("solved_early")
+            best = self._grades[self._best_sha]["frac"] if self._best_sha is not None else 0.0
+            if (c.stuck_after_tokens and self.stuck is None and self._used() >= c.stuck_after_tokens
+                    and c.stuck_lo <= best < 1.0 and turn - self._best_turn >= c.stuck_turns):
+                self.stuck = {"prefix_len": len(self.messages), "turn": turn, "tokens": self._used(),
+                              "best_frac": best, "frac": self._grades[self._cur_sha]["frac"]}
+                self.mark("stuck")
+
+        def restore_best(self) -> None:
+            """keep_best: write the best-graded version back when the final file grades lower (never raises)."""
+            try:
+                if not (self.config.keep_best and self._online and self._best_sha is not None):
+                    return
+                self.online_check()  # the final file may not have been graded yet
+                cur = self._grades.get(self._cur_sha, {}).get("frac", 0.0)
+                best = self._grades[self._best_sha]
+                if best["frac"] > cur:
+                    import base64
+                    b64 = base64.b64encode(best["code"]).decode()
+                    self.sandbox_exec(f"printf %s '{b64}' | base64 -d > {WORK}/solution.py", timeout=120)
+                    self._cur_sha, self.restored_best = self._best_sha, True
+                    self.mark(f"restored_best {cur:.2f}->{best['frac']:.2f}")
+            except Exception as e:  # noqa: BLE001 - the rollout is graded as it stands
+                self.mark(f"restore_best failed: {e}")
+
+        def after_step(self) -> None:
+            super().after_step()
+            self.online_check()
+
+        def run(self, task, **kwargs):
+            try:
+                return super().run(task, **kwargs)
+            finally:
+                self.restore_best()
+
         def query(self) -> dict:
+            if self._solved:  # raised here, inside the step, so run() ends normally with this status
+                raise SolvedEarly("/work/solution.py passes every hidden test; the rollout ends here.")
             budget = self.config.output_token_budget
             before = out_tokens(self.model)
             if before + self.config.prefix_output_tokens >= budget:

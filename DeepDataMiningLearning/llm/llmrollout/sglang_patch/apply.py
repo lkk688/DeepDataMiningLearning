@@ -15,7 +15,9 @@ flag is set. Unset, SGLang behaves exactly as shipped.
    on the next turn instead of recomputing it after other episodes' prefills evicted it. Capped at
    SGLANG_EPISODE_KV_MAX_PCT of the KV pool and half the Mamba slots; released oldest first, and whenever fewer than
    SGLANG_EPISODE_KV_MIN_RUNNING requests run and the next request does not fit, so retention may delay admission
-   but never starves the GPU. Use it with --schedule-policy lpm, so returning episodes are admitted first.
+   but never starves the GPU; and whenever a state slot cannot be allocated otherwise (a retained prefix pins its
+   checkpoint, so eviction alone can find nothing). Use it with --schedule-policy lpm, so returning episodes are
+   admitted first.
 
 Run it with the python of the environment to patch:
   $SGLANG_VENV/bin/python -I apply.py [--revert]      # edits sglang in place; originals kept as *.orig
@@ -123,6 +125,40 @@ EDITS = {
         "        tree_cache.unlock(req.lock)\n"
         "    req.lock = None\n"
         "    _release_overallocated_kv_indices(\n")],
+    "mem_cache/unified_cache/components/mamba.py": [(
+        "            self.cache.evict_for_alloc(EvictParams(num_tokens=0, mamba_num=1))\n"
+        "            slot = self.cache.req_to_token_pool.mamba_allocator.alloc(1)\n"
+        "            assert slot is not None, \"Can not alloc mamba cache\"\n"
+        "        return slot\n",
+        "            self.cache.evict_for_alloc(EvictParams(num_tokens=0, mamba_num=1))\n"
+        "            slot = self.cache.req_to_token_pool.mamba_allocator.alloc(1)\n"
+        "            # Episode KV retention (agentrl patch): retained prefixes pin their checkpoints, so eviction can\n"
+        "            # find nothing; give them back, oldest first, before failing.\n"
+        "            from sglang.srt.mem_cache.common import episode_kv_release_one\n"
+        "\n"
+        "            while slot is None and episode_kv_release_one(self.cache):\n"
+        "                self.cache.evict_for_alloc(EvictParams(num_tokens=0, mamba_num=1))\n"
+        "                slot = self.cache.req_to_token_pool.mamba_allocator.alloc(1)\n"
+        "            assert slot is not None, \"Can not alloc mamba cache\"\n"
+        "        return slot\n")],
+    "mem_cache/allocation.py": [(
+        "    if available < needed and supports_mamba:\n"
+        "        tree_cache.evict_for_alloc(\n"
+        "            EvictParams(num_tokens=0, mamba_num=needed - available)\n"
+        "        )\n"
+        "    return allocator.schedulable_available_size() >= needed\n",
+        "    if available < needed and supports_mamba:\n"
+        "        tree_cache.evict_for_alloc(\n"
+        "            EvictParams(num_tokens=0, mamba_num=needed - available)\n"
+        "        )\n"
+        "        # Episode KV retention (agentrl patch): give back retained prefixes, oldest first, while short.\n"
+        "        from sglang.srt.mem_cache.common import episode_kv_release_one\n"
+        "\n"
+        "        while allocator.schedulable_available_size() < needed and episode_kv_release_one(tree_cache):\n"
+        "            tree_cache.evict_for_alloc(\n"
+        "                EvictParams(num_tokens=0, mamba_num=needed - allocator.schedulable_available_size())\n"
+        "            )\n"
+        "    return allocator.schedulable_available_size() >= needed\n")],
     "managers/schedule_policy.py": [(
         "from sglang.srt.mem_cache.common import match_kv_cache, touch_waiting_prefix\n",
         "from sglang.srt.mem_cache.common import (\n"

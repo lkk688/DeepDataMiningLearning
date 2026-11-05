@@ -51,10 +51,15 @@ def harness_env(root: Path, base_url: str, model: str, label: str, judges: int) 
             "AGENTRL_JUDGE_LABEL": f"llmrollout-{label}", "CPTOOL_JUDGES": str(judges)}
 
 
+def harness_config(path: str) -> Path:
+    """A harness config: "" = harness/configs/cptool-api.yaml; a relative path is relative to the package."""
+    return PKG / path if path and not Path(path).is_absolute() else Path(path or HARNESS / "configs/cptool-api.yaml")
+
+
 def run_harness(mimoagent: Path, env: dict, rows: str, out_dir: Path, log: Path, k=1, workers=16, config="") -> int:
     """One harness run: mimoagent's batch CLI (harness/cli.py) in mimoagent's uv environment, as installed (--no-sync:
     other jobs may share it). Removes this run's judge containers when it returns."""
-    cmd = ["uv", "run", "--no-sync", "python", HARNESS / "cli.py", "-c", config or HARNESS / "configs/cptool-api.yaml",
+    cmd = ["uv", "run", "--no-sync", "python", HARNESS / "cli.py", "-c", harness_config(config),
            "--dataset", Path(rows).resolve(), "--num-rollouts", str(k), "-w", str(workers), "-o", out_dir]
     try:
         return run_logged(cmd, log, cwd=mimoagent, env=env)
