@@ -1,0 +1,44 @@
+# cptool harness for an OpenAI-compatible server (llmrollout/workloads/agent.py sets MIMOAGENT_MODEL_NAME,
+# OPENAI_BASE_URL, OPENAI_API_KEY). Competitive programming with tools in a Docker sandbox (cptool_env.py):
+#   - budget-mimocode agent: at most 60 steps, 8,192 output tokens per model call, 65,536 per rollout, 3 h wall clock;
+#     a call cut off at max_tokens continues with a "you were cut off" message instead of ending the rollout;
+#   - tools bash (60 s default, 120 s max, killed with its children on timeout), read, write, edit, grep, glob;
+#   - sandbox agentrl/py-judge:0 with no network, 2 CPUs, 4 GB; the answer is /work/solution.py, graded on hidden
+#     tests outside the sandbox. top_k is not sent (not every server accepts it).
+use_dataset_env: true
+
+agent:
+  type: budget-mimocode
+  output_token_budget: 65536
+  wall_clock_limit: 10800
+  tools:
+    - tool: bash
+      config:
+        timeout: 60
+        max_timeout: 120
+    - tool: read
+    - tool: write
+    - tool: edit
+    - tool: grep
+    - tool: glob
+  step_limit: 60
+
+environment:
+  cwd: "/work"
+  timeout: 120
+  environment_class: cptool_env.KillOnTimeoutDockerEnvironment
+  run_args: ["--network=none", "--cpus=2", "--memory=4g", "--memory-swap=4g", "--pids-limit=512", "--label=agentrl.sandbox=cptool-p4"]
+  anti_hack_cleanup: false
+  git_leak_prevention: none
+
+model:
+  model_name: "${MIMOAGENT_MODEL_NAME}"
+  protocol: chat
+  model_kwargs:
+    base_url: "${OPENAI_BASE_URL}"
+    api_key: "${OPENAI_API_KEY}"
+    temperature: 1.0
+    top_p: 0.95
+    max_tokens: 8192
+    timeout: 1800
+    max_retries: 3

@@ -1,0 +1,41 @@
+# The same cptool harness for RL training, where verl's rollout model drives the agent (defaults point at a local
+# SGLang server of the 9B; top_k 20 is sent, max_retries 0 so a failed call surfaces in training). Limits as in
+# cptool-api.yaml: 60 steps, 8,192 output tokens per call, 65,536 per rollout, 3 h wall clock.
+use_dataset_env: true
+
+agent:
+  type: budget-mimocode
+  output_token_budget: 65536
+  wall_clock_limit: 10800
+  tools:
+    - tool: bash
+      config:
+        timeout: 60
+        max_timeout: 120
+    - tool: read
+    - tool: write
+    - tool: edit
+    - tool: grep
+    - tool: glob
+  step_limit: 60
+
+environment:
+  cwd: "/work"
+  timeout: 120
+  environment_class: cptool_env.KillOnTimeoutDockerEnvironment
+  run_args: ["--network=none", "--cpus=2", "--memory=4g", "--memory-swap=4g", "--pids-limit=512", "--label=agentrl.sandbox=cptool-p4"]
+  anti_hack_cleanup: false
+  git_leak_prevention: none
+
+model:
+  model_name: "${MIMOAGENT_MODEL_NAME:-mimo-9b}"
+  protocol: chat
+  model_kwargs:
+    base_url: "${OPENAI_BASE_URL:-http://127.0.0.1:30030/v1}"
+    api_key: "${OPENAI_API_KEY:-none}"
+    temperature: 1.0
+    top_p: 0.95
+    top_k: 20
+    max_tokens: 8192
+    timeout: 3600
+    max_retries: 0

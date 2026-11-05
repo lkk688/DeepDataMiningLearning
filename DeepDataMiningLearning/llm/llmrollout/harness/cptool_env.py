@@ -1,0 +1,613 @@
+"""Tool-enabled competitive-programming environment for mimoagent (`dataset_type: cptool`), plus a budget agent.
+
+The agent works in a persistent sandbox (agentrl/py-judge:0: python 3.12, g++; --network none) with the harness's
+tools (bash, read, write, edit, grep, glob). It sees /work/problem.md and, where the problem set has public tests
+(LiveCodeBench), /work/examples/ with a runner /work/run_examples.py. It must leave its answer in /work/solution.py.
+Hidden tests never enter the sandbox: after the agent stops, the file is copied out and graded on the host with
+lib/cp/stdio_grade.py (LCB testing_util, per-test mode, the validated grader) against every test of the problem.
+
+Scoring contract (unit-tested by lib/cp/cptool_check.py before any measurement):
+  reward = 1 iff /work/solution.py exists, is non-empty and passes every hidden test, else 0
+  extra: frac (tests passed), no_file, size, solution_sha1, last_message_has_code (diagnosis only)
+  the answer is only the file: code in the final message is not graded (recorded as last_message_has_code)
+NeMo statements carry examples as free text (only 36 of 100 first examples match the first test exactly), so NeMo
+problems get no example files; the agent writes its own checks.
+
+Budget agent (`agent.type: budget-mimocode`): mimocode-agent that stops (LimitsExceeded) once the run's cumulative
+output tokens reach `output_token_budget` (default 98,304 = P1's 3 rounds x 32,768), so tools-on and tools-off
+runs can be compared at the same generation budget. A turn cut off at max_tokens (no tool call) does not end the run
+as it would in the base loop: the agent is told it was cut off and continues while budget remains (smoke test
+2026-10-08: 2 of 5 rollouts had ended after one 32k turn without ever writing the file).
+"""
+import atexit, hashlib
+import json
+import os
+import re
+import shlex
+import sys
+import tempfile
+import threading
+import time
+from dataclasses import dataclass
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import stdio_grade  # noqa: E402
+
+from mimoagent import Environment  # noqa: E402
+from mimoagent.environments.datasets.base import REWARD_TESTBED_CORRUPTED, DatasetEnvironment  # noqa: E402
+
+DATASET_TYPE = "cptool"
+WORK = "/work"
+_POOL = {"pool": None}
+
+RUN_EXAMPLES = r'''#!/usr/bin/env python3
+"""Run /work/solution.py on the public examples in /work/examples (stdin problems) or call the method named in
+/work/examples/func_name (call-based problems: one JSON value per input line). Prints PASS/FAIL per example."""
+import json, os, subprocess, sys
+ex = "/work/examples"
+fn = open(os.path.join(ex, "func_name")).read().strip() if os.path.exists(os.path.join(ex, "func_name")) else None
+cases = sorted(f[:-3] for f in os.listdir(ex) if f.endswith(".in"))
+ok = 0
+for c in cases:
+    inp, want = open(f"{ex}/{c}.in").read(), open(f"{ex}/{c}.out").read()
+    if fn:
+        code = ("import json,sys\nsys.setrecursionlimit(10**6)\nexec(open('/work/solution.py').read())\n"
+                f"args=[json.loads(l) for l in sys.stdin.read().splitlines() if l.strip()]\n"
+                f"print(json.dumps(Solution().{fn}(*args)))\n")
+        p = subprocess.run([sys.executable, "-c", code], input=inp, capture_output=True, text=True, timeout=20)
+        good = p.returncode == 0 and json.loads(p.stdout.strip() or "null") == json.loads(want)
+    else:
+        p = subprocess.run([sys.executable, "/work/solution.py"], input=inp, capture_output=True, text=True, timeout=20)
+        good = p.returncode == 0 and p.stdout.split() == want.split()
+    ok += good
+    print(f"{c}: {'PASS' if good else 'FAIL'}")
+    if not good:
+        print("  expected:", want[:300].strip()); print("  got:", (p.stdout or "")[:300].strip())
+        if p.stderr: print("  stderr:", p.stderr[-500:].strip())
+print(f"{ok}/{len(cases)} examples passed")
+'''
+
+TASK_TEMPLATE = """Solve the following competitive programming problem in Python 3.
+
+The problem statement is in /work/problem.md. {examples}Write your final, complete solution to /work/solution.py: \
+{io}. It will be graded on hidden tests after you finish; only /work/solution.py is graded. You can run Python in \
+the sandbox to test your code; there is no internet access. Stop when you are confident in /work/solution.py.
+
+{statement}"""
+
+
+TRUNCATED_MSG = ("Your previous response was cut off at the length limit before you used a tool or finished. Think "
+                 "more concisely: write /work/solution.py now, test it, and refine it if needed.")
+
+
+_POOL_LOCK = threading.Lock()
+
+
+def _kill_on_timeout_class():
+    from mimoagent.environments.docker import DockerEnvironment
+
+    class KillOnTimeoutDockerEnvironment(DockerEnvironment):
+        """DockerEnvironment whose command timeout also kills what the command started in the container.
+
+        The released execute() times out the host-side `docker exec` client only: the processes in the container keep
+        running (P4b smoke 2026-10-17: model test scripts still running 7-15 min after their 60-120 s timeout, holding
+        the sandbox's 2 CPUs), and the bash tool turns the TimeoutExpired into "Failed to execute command: ...". Here
+        the command runs under coreutils `timeout --kill-after=5` (it signals the whole process group, so children of
+        `bash -c` die too) and a timeout is reported as reason client_timeout, which the bash tool renders as
+        "Error: Command timed out after Ns. Partial output below." P4 harness only (configs/harness/cptool-docker-p4.yaml).
+        """
+
+        def execute(self, command, cwd="", timeout=None):
+            t = int(timeout or self.config.timeout)
+            r = super().execute(f"timeout --kill-after=5 {t} bash -c {shlex.quote(command)}", cwd=cwd, timeout=t + 30)
+            if r.get("returncode") in (124, 137):
+                r["reason"] = "client_timeout"
+            return r
+
+    return KillOnTimeoutDockerEnvironment
+
+
+def __getattr__(name):  # environment_class: cptool_env.KillOnTimeoutDockerEnvironment (built lazily: needs mimoagent)
+    if name == "KillOnTimeoutDockerEnvironment":
+        cls = _kill_on_timeout_class()
+        globals()[name] = cls
+        return cls
+    raise AttributeError(name)
+
+
+def judge_pool():
+    # one pool per process: rollouts run in threads, and without the lock every thread that graded first built its own
+    # pool (2026-10-10: 28 worker threads -> 448 judge containers on one GPU's run)
+    with _POOL_LOCK:
+        if _POOL["pool"] is None:
+            _POOL["pool"] = stdio_grade.make_pool(int(os.environ.get("CPTOOL_JUDGES", "8")))
+            atexit.register(_POOL["pool"].close)
+        return _POOL["pool"]
+
+
+class CPToolEnvironment(DatasetEnvironment):
+    REPO_PATH = WORK
+    HAS_VERIFIER = True
+    _GIT_LEAK_PREVENTION_DEFAULT = "none"
+
+    def __init__(self, base_env: Environment, instance: dict):
+        super().__init__(base_env, instance)
+        self.set, self.pid = instance["cp_set"], instance["cp_id"]
+        self.func_name = instance.get("func_name")
+        self._solution: bytes | None = None
+
+    @classmethod
+    def default_docker_image(cls, instance):
+        return "agentrl/py-judge:0"
+
+    def _setup_dataset_specific(self) -> None:
+        self.execute(f"mkdir -p {WORK}/examples")
+        self.copy_text_to(self.instance["statement"], f"{WORK}/problem.md")
+        pub = self.instance.get("public_tests") or []
+        for k, t in enumerate(pub):
+            self.copy_text_to(t["input"], f"{WORK}/examples/{k:02d}.in")
+            self.copy_text_to(t["output"], f"{WORK}/examples/{k:02d}.out")
+        if pub:
+            if self.func_name:
+                self.copy_text_to(self.func_name + "\n", f"{WORK}/examples/func_name")
+            self.copy_text_to(RUN_EXAMPLES, f"{WORK}/run_examples.py", executable=True)
+        else:
+            self.execute(f"rmdir {WORK}/examples")
+
+    # the answer is the file, not a diff
+    def _capture_model_diff(self) -> tuple[str, str]:
+        self._solution = None
+        try:
+            res = self.execute(f"test -f {WORK}/solution.py && base64 {WORK}/solution.py || echo __NOFILE__", timeout=120)
+            out = str(res.get("output", ""))
+            if "__NOFILE__" in out:
+                self._solution = b""
+            else:
+                import base64
+                self._solution = base64.b64decode("".join(out.split()))
+            return self._solution.decode("utf-8", "replace"), ""
+        except Exception as e:  # noqa: BLE001 - infra fault, graded as such
+            return "", repr(e)
+
+    def _do_calculate_reward(self, timeout=None, model_patch: str = "") -> tuple[float, str, dict]:
+        if self._solution is None:
+            return 0.0, "solution capture failed", {"error_category": REWARD_TESTBED_CORRUPTED, "resolved": False}
+        rw, out, extra = grade_solution(self.set, self.pid, self._solution, self.func_name)
+        # diagnosis only (never graded): did the final message hold code although the file was missing or wrong?
+        extra["last_message_has_code"] = bool(stdio_grade.extract_code(self._doer_result or ""))
+        extra.update(agent_stats(getattr(self, "_doer_agent", None)))
+        return rw, out, extra
+
+
+def agent_stats(agent) -> dict:
+    """What the rollout's agent did, recorded with its reward (analysis reads these instead of parsing logs):
+    assistant turns, turns cut off at max_tokens, output tokens (incl. a replayed prefix), harness-plus events."""
+    if agent is None:
+        return {}
+    try:
+        out = out_tokens(agent.model) + int(getattr(agent.config, "prefix_output_tokens", 0) or 0)
+    except Exception:  # noqa: BLE001 - stats are diagnostic only
+        out = None
+    return {"agent_turns": sum(m.get("role") == "assistant" for m in getattr(agent, "messages", [])),
+            "agent_truncated_turns": int(getattr(agent, "n_truncated_turns", 0)),
+            "agent_output_tokens": out,
+            "agent_harness_events": list(getattr(agent, "harness_events", []) or [])}
+
+
+def _grade_remote(url, set_, pid, code, budget=90, tries=3):
+    """judge_server.py /grade (same stdio_grade per-test mode and budget) -> the dict shape of stdio_grade.grade."""
+    import time
+    import urllib.request
+    body = json.dumps({"items": [{"set": set_, "id": pid, "code": code}], "mode": "per_test", "budget": budget}).encode()
+    err = None
+    for k in range(tries):
+        try:
+            req = urllib.request.Request(url.rstrip("/") + "/grade", data=body, headers={"Content-Type": "application/json"})
+            r = json.loads(urllib.request.urlopen(req, timeout=900).read())["results"][0]
+            if str(r.get("error") or "").startswith("judge:"):
+                raise RuntimeError(r["error"])
+            return {"passed": r["passed"], "total": r["total"], "frac": r["frac"], "reward": 1.0 if r["full"] else 0.0,
+                    "meta": {"error": r.get("error")}}
+        except Exception as e:  # noqa: BLE001 - retried, then reported as an infra fault (masked, not a false 0)
+            err = e
+            time.sleep(5 * (k + 1))
+    return {"passed": 0, "total": 0, "frac": 0.0, "reward": 0.0, "meta": {"error": f"runner failed: judge service {err!r}"[:300]}}
+
+
+def grade_solution(set_, pid, solution: bytes, func_name=None):
+    """The scoring contract, shared with the unit check."""
+    code = solution.decode("utf-8", "replace")
+    extra = {"no_file": not code.strip(), "size": len(solution),
+             "solution_sha1": hashlib.sha1(solution).hexdigest(), "resolved": False}
+    if not code.strip():
+        return 0.0, "no /work/solution.py", {**extra, "frac": 0.0}
+    url = os.environ.get("CPTOOL_JUDGE_URL")
+    if url:  # P4 training: every rollout's env actor is its own process, so grading goes to lib/cp/judge_server.py
+        g = _grade_remote(url, set_, pid, code)
+    else:
+        t = stdio_grade.load_tests(set_, pid)
+        g = stdio_grade.grade(judge_pool(), code, t["inputs"], t["outputs"], func_name, mode="per_test")
+    if str(g["meta"].get("error", "")).startswith("runner failed"):
+        return 0.0, str(g["meta"])[:2000], {**extra, "frac": 0.0, "error_category": REWARD_TESTBED_CORRUPTED}
+    full = g["reward"] == 1.0
+    extra.update(frac=g["frac"], passed=g["passed"], total=g["total"], resolved=full)
+    return float(full), f"passed {g['passed']}/{g['total']} hidden tests", extra
+
+
+TRUNCATED_MSG_FOCUSED = ("Your previous response was cut off at the length limit before you used a tool or finished. "
+                         "Continue with a smaller response: make one focused tool call now (write or edit "
+                         "/work/solution.py with at most about 50 lines, or run a test), and grow the solution across "
+                         "separate responses instead of reasoning through everything at once.")
+
+# Harness options adopted from DeepSeek Harness and StepFun Step-Code (PROGRESS_2026-10-09.md section 13.4). All are
+# off by default: the default agent is the P3 harness (probe, branching and the P3 arms run on it, unchanged).
+TRUNCATED_CALL_ERROR = ("This tool call was not executed: the response hit the output token limit, so its arguments "
+                        "may be truncated. Re-issue the tool call with complete arguments.")  # Step-Code agent-loop.ts
+REPEAT_GENTLE = ("You are repeating the exact same tool call with identical arguments. Carefully analyze the previous "
+                 "result before calling again: if the task is not complete, try a different approach or different "
+                 "arguments instead of repeating the call.")  # DeepSeek Harness guard/repeat-tool-reminder
+REPEAT_DETAILED = ("Repeated tool call detected:\n- tool: {tool}\n- consecutive_calls: {n}\n- arguments: {args}\nThe "
+                   "repeated calls are not making progress. Do not call this tool with these exact arguments again. "
+                   "Inspect the latest result and choose a different action, different arguments, or finish the task "
+                   "if enough evidence has been gathered.")
+REVIEW_MSG = ("Before you finish, review your work against the original task. {file_note}Check the input format, "
+              "boundary cases (smallest and largest inputs, empty or equal values) and the time limit. If you changed "
+              "/work/solution.py after your last test, run it again. If something is wrong, fix it; if everything is "
+              "verified, reply with a short final message and no tool call.")  # Step-Code completion review
+BUDGET_MSG = ("[Budget] {used:,} of {budget:,} output tokens used; {left:,} remain. Keep /work/solution.py up to date "
+              "with your best working version.")  # Step-Code goal-mode token readout
+
+
+def out_tokens(model) -> int:
+    """Output tokens the model has generated so far: mimoagent's HTTP models keep token_stats; verl's rollout model
+    (recipes/general _VerlRolloutModel, P4 training) keeps n_generated_tokens instead."""
+    st = getattr(model, "token_stats", None)
+    if st is not None:
+        return int(getattr(st, "output_tokens", 0) or 0)
+    return int(getattr(model, "n_generated_tokens", 0) or 0)
+
+
+def per_call_cap(model) -> int:
+    """max_tokens of one call: model_kwargs for the HTTP models, per_turn_max_tokens for verl's rollout model."""
+    kw = getattr(getattr(model, "config", None), "model_kwargs", None) or {}
+    return int(kw.get("max_tokens", 0) or getattr(model, "_per_turn_max_tokens", 0) or 0)
+
+
+def make_budget_agent_class():
+    import json as _json
+    from dataclasses import field as _field
+    from mimoagent.agents.base import FormatError, LimitsExceeded, TerminatingException, _model_io_tokens
+    from mimoagent.agents.default import _collect_tool_calls
+    from mimoagent.agents.mimocode import MimocodeAgent
+    from mimoagent.agents.mimocode.mimocode_agent import MimocodeAgentConfig, _extract_stray_tool_call
+
+    @dataclass
+    class BudgetConfig(MimocodeAgentConfig):
+        output_token_budget: int = 98304
+        # output tokens already spent by a replayed prefix (lib/cp/cptool_branch.py continues a rollout from one of
+        # its states; prefix + continuation stay within the same budget as a rollout from scratch)
+        prefix_output_tokens: int = 0
+        # >0: seconds of wall clock after which the next model call ends the run like the token budget (LimitsExceeded:
+        # graded as usual, trajectory kept). P4b v2: the outer trajectory_timeout discards the trajectory and scores the
+        # infra sentinel, which masked the slowest rollouts from training instead of scoring them.
+        wall_clock_limit: int = 0
+        # --- harness-plus options (all off = the P3 harness) ---
+        truncated_msg_style: str = "default"          # "focused": Step-Code's smaller-response recovery wording
+        fail_truncated_tool_calls: bool = False       # Step-Code: never execute calls from a length-cut reply
+        resample_leaked_tool_markup: int = 0          # Step-Code: resample up to N times when <tool_call> leaks
+        repeat_reminder_thresholds: list = _field(default_factory=list)  # DeepSeek: e.g. [3, 5, 8]
+        completion_review: int = 0                    # Step-Code: review prompts before an Idle stop
+        budget_readout: list = _field(default_factory=list)  # Step-Code goal mode: e.g. [0.5, 0.75, 0.9]
+        # --- context options (P4 harness screen; off = the full history, as the model was trained) ---
+        history_window: int = 0          # >0: the model sees system + task + a state message + the last N turns
+        keep_reasoning_last: int = -1    # >=0: reasoning_content only in the last K assistant turns of the view
+
+    class BudgetMimocodeAgent(MimocodeAgent):
+        """mimocode-agent with a cumulative output-token budget per rollout (+ optional harness-plus options)."""
+
+        def __init__(self, model, env, *, config_class=BudgetConfig, **kwargs):
+            super().__init__(model, env, config_class=config_class, **kwargs)
+            c = self.config
+            self._plus = bool(c.truncated_msg_style != "default" or c.fail_truncated_tool_calls
+                              or c.resample_leaked_tool_markup or c.repeat_reminder_thresholds or c.completion_review
+                              or c.budget_readout)
+            self._repeat_key, self._repeat_n, self._reviews, self._readouts_done = None, 0, 0, set()
+            self.harness_events: list = []
+            self._t0 = time.monotonic()
+
+        def _used(self):
+            return out_tokens(self.model) + self.config.prefix_output_tokens
+
+        # --- the interface P6 harness candidates build on (lib/hpo/API.md) ---
+        def sandbox_exec(self, command: str, timeout: int = 30) -> dict:
+            """Run a shell command in this rollout's sandbox (cwd /work) without showing it to the model:
+            {"output": str, "returncode": int}. Works in evaluation (local DockerEnvironment) and in verl training (the
+            remote env actor)."""
+            actor = getattr(self, "_env_actor", None)
+            try:
+                if actor is not None:
+                    import ray
+                    r = ray.get(actor.execute_tool.remote("bash", {"command": command, "description": "harness check",
+                                                                   "timeout": int(timeout) * 1000}))
+                    res = (r or {}).get("result") or {}
+                    out = res.get("output", (r or {}).get("message", ""))
+                    rc = ((res.get("metadata") or {}).get("returncode")
+                          if (res.get("metadata") or {}).get("returncode") is not None
+                          else (0 if res.get("success", (r or {}).get("kind") == "ok") else 1))
+                    return {"output": str(out), "returncode": int(rc)}
+                r = self.env.execute(command, timeout=int(timeout))
+                return {"output": str(r.get("output", "")), "returncode": int(r.get("returncode", 0) or 0)}
+            except Exception as e:  # noqa: BLE001 - a harness check must never end the rollout
+                return {"output": f"[sandbox_exec failed: {e}]", "returncode": -1}
+
+        def budget_used(self) -> int:
+            return self._used()
+
+        def budget_left(self) -> int:
+            return max(0, self.config.output_token_budget - self._used())
+
+        def elapsed_s(self) -> float:
+            return time.monotonic() - self._t0
+
+        def mark(self, event: str) -> None:
+            """Record a harness event (shows up in reward_extra_info.json agent_harness_events)."""
+            self.harness_events.append(str(event)[:80])
+
+        def query(self) -> dict:
+            budget = self.config.output_token_budget
+            before = out_tokens(self.model)
+            if before + self.config.prefix_output_tokens >= budget:
+                raise LimitsExceeded(f"output token budget {budget} reached")
+            c = self.config
+            if c.wall_clock_limit and time.monotonic() - self._t0 >= c.wall_clock_limit:
+                self.harness_events.append("wall_clock_limit")
+                raise LimitsExceeded(f"wall clock limit {c.wall_clock_limit}s reached")
+            if c.history_window > 0 or c.keep_reasoning_last >= 0:
+                # the model sees a reduced view; the full conversation (saved trajectory) gets only the new reply
+                full = self.messages
+                self.messages = self._view(full)
+                n_view = len(self.messages)
+                try:
+                    out = super().query()
+                finally:
+                    new = self.messages[n_view:]
+                    self.messages = full + new
+            else:
+                out = super().query()
+            self._last_out = out_tokens(self.model) - before
+            return out
+
+        def _view(self, msgs):
+            """system + task, a state message when turns were dropped, then the last `history_window` turns (a turn
+            starts at an assistant message, so tool results stay with their calls); reasoning kept only in the last
+            `keep_reasoning_last` assistant messages."""
+            c = self.config
+            head, rest = msgs[:2], list(msgs[2:])
+            dropped = False
+            if c.history_window > 0:
+                starts = [i for i, m in enumerate(rest) if m.get("role") == "assistant"]
+                if len(starts) > c.history_window:
+                    rest = rest[starts[-c.history_window]:]
+                    dropped = True
+            if c.keep_reasoning_last >= 0:
+                a_idx = [i for i, m in enumerate(rest) if m.get("role") == "assistant"]
+                keep = set(a_idx[len(a_idx) - c.keep_reasoning_last:]) if c.keep_reasoning_last else set()
+                rest = [({**m, "reasoning_content": ""} if (m.get("role") == "assistant" and i not in keep) else m)
+                        for i, m in enumerate(rest)]
+            state = [{"role": "user", "content": self._state_message()}] if dropped else []
+            return head + state + rest
+
+        def _state_message(self):
+            try:
+                out = str(self.env.execute(f"test -f {WORK}/solution.py && head -c 12000 {WORK}/solution.py || echo __NOFILE__")
+                          .get("output", ""))
+            except Exception:  # noqa: BLE001 - the state message is best effort
+                out = "__NOFILE__"
+            if "__NOFILE__" in out:
+                body = "/work/solution.py does not exist yet."
+            else:
+                body = f"Current /work/solution.py:\n```python\n{out.rstrip()}\n```"
+            return (f"[Context] Earlier turns were removed to keep the context short; the files in /work are unchanged. "
+                    f"{body}\nThe most recent turns follow.")
+
+        def _cut(self):
+            cap = per_call_cap(self.model)
+            return bool(cap) and getattr(self, "_last_out", 0) >= cap - 64
+
+        def _truncated_msg(self):
+            return TRUNCATED_MSG_FOCUSED if self.config.truncated_msg_style == "focused" else TRUNCATED_MSG
+
+        def step(self):
+            if not self._plus:
+                # the P3 harness. A turn cut off at max_tokens has no tool call, which the base loop reads as "done"
+                # (Idle). Here it is a truncation: tell the model and continue while budget remains (P1's analogue:
+                # a truncated round got its own feedback and the next round).
+                res = super().step()
+                if res is None and self._cut():
+                    self.n_truncated_turns = getattr(self, "n_truncated_turns", 0) + 1
+                    self.add_message("user", TRUNCATED_MSG)
+                    return {"truncated_turn": True}
+                return res
+            return self._step_plus()
+
+        def _step_plus(self):
+            c = self.config
+            response = self.query()
+            calls = _collect_tool_calls(response)
+            tries = 0
+            while (not calls and tries < c.resample_leaked_tool_markup and not self._cut()
+                   and any(t in (response.get("content") or "") for t in ("<tool_call>", "<function="))):
+                # a serving-side parser failure leaked the call into text: drop that reply, sample again
+                self.messages.pop(); tries += 1
+                self.harness_events.append("resample_leaked_markup")
+                response = self.query()
+                calls = _collect_tool_calls(response)
+            if not calls:
+                stray = _extract_stray_tool_call(response.get("content") or "")
+                if stray is not None:
+                    self.tool_call_errors.append(True)
+                    raise FormatError(f"Unknown tool '{stray}'. Available tools: {self.tool_registry.list_tools()}")
+                self.tool_call_errors.append(False)
+                if self._cut():
+                    self.n_truncated_turns = getattr(self, "n_truncated_turns", 0) + 1
+                    self.add_message("user", self._truncated_msg())
+                    return {"truncated_turn": True}
+                if self._reviews < c.completion_review:
+                    self._reviews += 1
+                    self.harness_events.append("completion_review")
+                    out = str(self.env.execute(f"test -s {WORK}/solution.py && echo HAS || echo NONE").get("output", ""))
+                    note = "" if "HAS" in out else "/work/solution.py does not exist or is empty: write it first. "
+                    self.add_message("user", REVIEW_MSG.format(file_note=note))
+                    return {"completion_review": True}
+                return None
+            if c.fail_truncated_tool_calls and self._cut():
+                self.harness_events.append("failed_truncated_calls")
+                self.tool_call_errors.append(False)
+                for call in calls:
+                    self._emit_outcome(call, TRUNCATED_CALL_ERROR)
+                return {"truncated_calls": len(calls)}
+            outcomes = self._run_tool_calls(calls)
+            self.tool_call_errors.append(any(isinstance(o, FormatError) for o in outcomes))
+            terminating = None
+            for call, outcome in zip(calls, outcomes):
+                self._emit_outcome(call, outcome)
+                if isinstance(outcome, TerminatingException) and terminating is None:
+                    terminating = outcome
+            if terminating is not None:
+                raise terminating
+            self._after_calls(calls)
+            return {"outcomes": outcomes}
+
+        def _after_calls(self, calls):
+            c = self.config
+            notes = []
+            if c.repeat_reminder_thresholds:
+                th = sorted(c.repeat_reminder_thresholds)
+                for call in calls:
+                    fn = call.get("function") or {}
+                    args = fn.get("arguments")
+                    try:
+                        args = _json.dumps(_json.loads(args) if isinstance(args, str) else args, sort_keys=True)
+                    except Exception:
+                        args = str(args)
+                    key = (fn.get("name"), args)
+                    self._repeat_n = self._repeat_n + 1 if key == self._repeat_key else 1
+                    self._repeat_key = key
+                    if self._repeat_n in th:
+                        self.harness_events.append(f"repeat_{self._repeat_n}")
+                        notes.append(REPEAT_GENTLE if self._repeat_n == th[0] else REPEAT_DETAILED.format(
+                            tool=key[0], n=self._repeat_n, args=args[:500] + ("..." if len(args) > 500 else "")))
+            if c.budget_readout:
+                used, budget = self._used(), c.output_token_budget
+                for f in sorted(c.budget_readout):
+                    if used >= f * budget and f not in self._readouts_done:
+                        self._readouts_done.add(f)
+                        self.harness_events.append(f"budget_{f}")
+                        notes.append(BUDGET_MSG.format(used=used, budget=budget, left=max(0, budget - used)))
+                        break
+            if notes:
+                self.add_message("user", "\n\n".join(notes))
+
+    return BudgetMimocodeAgent
+
+
+def make_hpo_agent_class():
+    """P6 harness candidate (P6_PLAN.md 2.3): the file in HPO_AGENT_FILE defines `class AgentHarness(BaseAgent)` on top
+    of budget-mimocode. It is statically checked (lib/hpo/candidate_check.py) before it is executed; an empty
+    HPO_AGENT_FILE gives the unchanged budget agent (the seed harness)."""
+    base = make_budget_agent_class()
+    path = os.environ.get("HPO_AGENT_FILE", "")
+    if not path:
+        return base
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "hpo"))
+    import candidate_check
+    src = open(path).read()
+    problems = candidate_check.check(src)
+    if problems:
+        raise ValueError(f"harness candidate {path} rejected: {problems}")
+    ns = {"BaseAgent": base, "__name__": f"hpo_candidate_{hashlib.sha1(src.encode()).hexdigest()[:8]}"}
+    exec(compile(src, path, "exec"), ns)  # noqa: S102 - statically checked candidate
+    return ns["AgentHarness"]
+
+
+def _patch_openai_reasoning_field() -> None:
+    """vLLM >= 0.10 returns the parsed reasoning as `reasoning`; mimoagent's OpenAI chat client reads only
+    `reasoning_content`. Without this, a call cut at max_tokens while thinking looks empty and ends the rollout
+    ("Empty assistant response"), and earlier reasoning is dropped from the history (teacher probe, Qwen3.8-27B, 10-25)."""
+    try:
+        from mimoagent.models import openai_chat as oc
+    except Exception:  # noqa: BLE001
+        return
+    if getattr(oc, "_agentrl_reasoning_patch", False):
+        return
+    orig = oc._build_assistant_payload
+
+    def build(message):
+        payload = orig(message)
+        if not payload.get("reasoning_content"):
+            r = getattr(message, "reasoning", None)
+            if r:
+                payload["reasoning_content"] = r
+        return payload
+
+    oc._build_assistant_payload = build
+    oc._agentrl_reasoning_patch = True
+
+
+def register() -> None:
+    _patch_openai_reasoning_field()
+    from mimoagent.agents import factory
+    from mimoagent.environments.datasets import DATASET_REGISTRY
+    DATASET_REGISTRY.setdefault(DATASET_TYPE, CPToolEnvironment)
+    factory._AGENT_LOADERS.setdefault("budget-mimocode", make_budget_agent_class)
+    factory._AGENT_LOADERS.setdefault("hpo-mimocode", make_hpo_agent_class)
+
+
+_NEMO_PREAMBLE = re.compile(r"\A.*?You must use ```python for just the final solution code block with the following "
+                           r"format:\s*```python\s*# Your code here\s*```\s*", re.S)
+
+
+def task_text(row):
+    if row["testtype"] == "functional":
+        io = (f"define the class Solution with the method {row['func_name']} as in the starter code below; it is "
+              "called directly, so do not read input or print")
+        stmt = row["statement"] + (f"\n\nStarter code:\n```python\n{row['starter_code']}\n```" if row.get("starter_code") else "")
+    else:
+        io = "read the input from stdin and write the answer to stdout"
+        # NeMo prompts open with "...use ```python for just the final solution code block...", which contradicts
+        # "the answer is /work/solution.py"; only the problem itself is kept
+        stmt = _NEMO_PREAMBLE.sub("", row["statement"])
+    ex = ("Public examples are in /work/examples; `python3 /work/run_examples.py` checks /work/solution.py on them. "
+          if row.get("public_tests") else "")
+    return TASK_TEMPLATE.format(examples=ex, io=io, statement=stmt), stmt
+
+
+def prep(set_, ids, out):
+    """problems.jsonl rows of a stdio set -> mimoagent rows (dataset_type cptool)."""
+    want = set(ids)
+    rows = [json.loads(l) for l in open(stdio_grade.STDIO / set_ / "problems.jsonl")]
+    rows = [r for r in rows if r["id"] in want]
+    with open(out, "w") as f:
+        for r in sorted(rows, key=lambda r: ids.index(r["id"])):
+            pub = []
+            if r.get("n_public"):
+                t = stdio_grade.load_tests(set_, r["id"])
+                pub = [{"input": i, "output": o} for i, o in list(zip(t["inputs"], t["outputs"]))[: r["n_public"]]]
+            r["public_tests"] = pub
+            task, stmt = task_text(r)
+            f.write(json.dumps({"instance_id": f"{set_}__{r['id']}", "dataset_type": DATASET_TYPE,
+                                "docker_image": "agentrl/py-judge:0", "cwd": WORK, "cp_set": set_, "cp_id": r["id"],
+                                "func_name": r.get("func_name"), "statement": stmt, "public_tests": pub,
+                                "problem_statement": task}) + "\n")
+    print(f"{len(rows)} rows -> {out}")
+
+
+if __name__ == "__main__":
+    # python cptool_env.py prep <set> <ids file (comma separated)> <out.jsonl> [limit]
+    if len(sys.argv) >= 5 and sys.argv[1] == "prep":
+        ids = open(sys.argv[3]).read().strip().split(",")
+        if len(sys.argv) > 5:
+            ids = ids[: int(sys.argv[5])]
+        prep(sys.argv[2], ids, sys.argv[4])
+    else:
+        sys.exit(__doc__)

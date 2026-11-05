@@ -1,0 +1,18 @@
+# Branch slot accounting on Flash-Next, one H200: stock SGLang vs the patch, same memory split.
+# Stock SGLang reserves 4 state slots per running request (lazy buffer), as if no two requests shared a checkpoint;
+# branches of one context do share theirs, so the cap binds with a third of the slot pool idle. The patch admits on
+# real free slots. Measured 2026-11-04: 32 branches 1,067 -> 1,613 tok/s, 64 in flight, same accuracy.
+#   python -m llmrollout -c llmrollout/configs/flashnext_branch_slots.yaml --site llmrollout/configs/sites/h200_shared.yaml server.gpu=6
+#   python -m llmrollout.summarize /data0/Developer/agentrl/runs/perf/flashnext_branch_slots
+defaults: [base.yaml]
+name: flashnext_branch_slots
+workloads: [sweep, passk]
+server:
+  mtp: 0                     # no MTP: at 8+ in flight its per-draft-token state snapshots cost more than they gain
+  max_running: 64
+  mem_fraction: 0.94         # 0.95 ran out of CUDA memory once the patch raised concurrency (CUDA graphs, activations)
+  mamba_ratio: 3             # state slots : KV = 3; branches of one 8K context need slots, not KV
+sweep: {ns: [1, 8, 16, 32, 64]}
+variants:
+  - {label: stock}
+  - {label: patched, patch: {branch_slots: true}}

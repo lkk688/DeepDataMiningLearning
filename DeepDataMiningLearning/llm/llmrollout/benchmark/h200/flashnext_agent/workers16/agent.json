@@ -1,0 +1,35 @@
+{
+ "patch_r1": {
+  "wall_s": 277,
+  "generated_tokens": -8,
+  "prompt_tokens": -122,
+  "cached_prompt_tokens": 0,
+  "generated_tokens_per_hour": -103,
+  "cached_share": -0.0,
+  "prefill_recomputed": -122,
+  "episodes": 32,
+  "solved": 1,
+  "exit_status": {
+   "Idle - Fail": 3,
+   "ModelQueryError - Fail": 28,
+   "ModelQueryError - Pass": 1
+  }
+ },
+ "stock_r1": {
+  "wall_s": 1680,
+  "generated_tokens": 939506,
+  "prompt_tokens": 13610628,
+  "cached_prompt_tokens": 11495104,
+  "generated_tokens_per_hour": 2013227,
+  "cached_share": 0.845,
+  "prefill_recomputed": 2115524,
+  "episodes": 32,
+  "solved": 11,
+  "exit_status": {
+   "Idle - Fail": 11,
+   "Idle - Pass": 10,
+   "ModelQueryError - Fail": 10,
+   "ModelQueryError - Pass": 1
+  }
+ }
+}

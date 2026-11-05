@@ -1,0 +1,16 @@
+{"label": "mtp0", "test": "independent", "n": 1, "prefix": 0, "wall_s": 23.92, "tokens": 256, "aggregate_tok_s": 10.7, "ttft_s": [0.234], "decode_tok_s": [10.8]}
+{"label": "mtp0", "test": "independent", "n": 2, "prefix": 0, "wall_s": 23.67, "tokens": 512, "aggregate_tok_s": 21.6, "ttft_s": [0.448, 0.454], "decode_tok_s": [11.0, 11.0]}
+{"label": "mtp0", "test": "independent", "n": 4, "prefix": 0, "wall_s": 21.73, "tokens": 1024, "aggregate_tok_s": 47.1, "ttft_s": [0.431, 0.439, 0.438, 0.438], "decode_tok_s": [12.0, 12.0, 12.0, 12.0]}
+{"label": "mtp0", "test": "independent", "n": 8, "prefix": 0, "wall_s": 21.23, "tokens": 1927, "aggregate_tok_s": 90.8, "ttft_s": [0.46, 0.47, 0.47, 0.47, 0.469, 0.468, 0.468, 0.467], "decode_tok_s": [12.3, 12.3, 12.3, 12.3, 12.3, 12.3, 12.3, 12.3]}
+{"label": "mtp0", "test": "rollouts", "n": 1, "prefix": 4096, "wall_s": 26.34, "tokens": 256, "aggregate_tok_s": 9.7, "ttft_s": [5.533], "decode_tok_s": [12.3]}
+{"label": "mtp0", "test": "rollouts", "n": 2, "prefix": 4096, "wall_s": 26.06, "tokens": 512, "aggregate_tok_s": 19.6, "ttft_s": [5.62, 5.616], "decode_tok_s": [12.5, 12.5]}
+{"label": "mtp0", "test": "rollouts", "n": 4, "prefix": 4096, "wall_s": 23.37, "tokens": 889, "aggregate_tok_s": 38.0, "ttft_s": [2.427, 2.439, 2.438, 2.438], "decode_tok_s": [12.2, 12.2, 12.1, 12.2]}
+{"label": "mtp0", "test": "rollouts", "n": 8, "prefix": 4096, "wall_s": 24.86, "tokens": 1937, "aggregate_tok_s": 77.9, "ttft_s": [2.785, 2.814, 2.813, 2.811, 2.811, 2.81, 2.809, 2.809], "decode_tok_s": [11.6, 11.6, 11.6, 11.6, 11.6, 11.6, 41.3, 11.6]}
+{"label": "mtp3", "test": "independent", "n": 1, "prefix": 0, "wall_s": 7.19, "tokens": 256, "aggregate_tok_s": 35.6, "ttft_s": [0.939], "decode_tok_s": [40.8]}
+{"label": "mtp3", "test": "independent", "n": 2, "prefix": 0, "wall_s": 9.16, "tokens": 512, "aggregate_tok_s": 55.9, "ttft_s": [0.215, 0.34], "decode_tok_s": [38.9, 28.9]}
+{"label": "mtp3", "test": "independent", "n": 4, "prefix": 0, "wall_s": 9.4, "tokens": 1024, "aggregate_tok_s": 108.9, "ttft_s": [0.356, 0.355, 0.355, 0.354], "decode_tok_s": [38.7, 28.2, 34.6, 33.7]}
+{"label": "mtp3", "test": "independent", "n": 8, "prefix": 0, "wall_s": 10.43, "tokens": 1940, "aggregate_tok_s": 186.0, "ttft_s": [0.38, 0.379, 0.378, 0.378, 0.378, 0.376, 0.376, 0.376], "decode_tok_s": [34.8, 25.4, 32.1, 29.6, 25.6, 30.5, 29.8, 32.9]}
+{"label": "mtp3", "test": "rollouts", "n": 1, "prefix": 4096, "wall_s": 14.84, "tokens": 256, "aggregate_tok_s": 17.3, "ttft_s": [5.792], "decode_tok_s": [28.2]}
+{"label": "mtp3", "test": "rollouts", "n": 2, "prefix": 4096, "wall_s": 12.89, "tokens": 512, "aggregate_tok_s": 39.7, "ttft_s": [0.553, 2.789], "decode_tok_s": [20.7, 27.0]}
+{"label": "mtp3", "test": "rollouts", "n": 4, "prefix": 4096, "wall_s": 12.86, "tokens": 946, "aggregate_tok_s": 73.5, "ttft_s": [1.373, 1.006, 1.371, 1.376], "decode_tok_s": [23.8, 24.0, 25.1, 22.2]}
+{"label": "mtp3", "test": "rollouts", "n": 8, "prefix": 4096, "wall_s": 15.35, "tokens": 1755, "aggregate_tok_s": 114.3, "ttft_s": [0.765, 1.44, 1.44, 2.124, 2.123, 2.624, 2.624, 2.904], "decode_tok_s": [19.6, 20.3, 15.5, 20.3, 21.5, 22.4, 91.7, 20.5]}

@@ -1,0 +1,33 @@
+{
+ "mtp0": {
+  "engine": "vllm",
+  "args": {
+   "gpu_memory_utilization": "0.5",
+   "max_num_seqs": "8",
+   "max_model_len": "32768",
+   "mamba_ssm_cache_dtype": "bfloat16",
+   "enable_prefix_caching": "True"
+  },
+  "kv_tokens": 534714,
+  "peak_running": 8,
+  "mtp_accept_len": null,
+  "prefix_hit_share": 0.897,
+  "crashed": false
+ },
+ "mtp3": {
+  "engine": "vllm",
+  "args": {
+   "gpu_memory_utilization": "0.5",
+   "max_num_seqs": "8",
+   "max_model_len": "32768",
+   "speculative_config": "{'method': 'mtp', 'num_speculative_tokens': 3}",
+   "mamba_ssm_cache_dtype": "bfloat16",
+   "enable_prefix_caching": "True"
+  },
+  "kv_tokens": 422498,
+  "peak_running": 8,
+  "mtp_accept_len": 2.78,
+  "prefix_hit_share": 0.746,
+  "crashed": false
+ }
+}

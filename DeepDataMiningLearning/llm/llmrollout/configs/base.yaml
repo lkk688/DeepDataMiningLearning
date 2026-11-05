@@ -1,0 +1,12 @@
+# Shared defaults for the llmrollout experiments (every key is documented in llmrollout/config.py).
+# Nothing here depends on the machine: paths, the vLLM image and docker options come from a site file
+# (`--site llmrollout/configs/sites/<site>.yaml`), and the GPU from the command line (`server.gpu=N`).
+model: {preset: flashnext}                   # Qwen3.8-Flash-Next-FP8 on one H200 (n-gram table in host RAM)
+server:
+  engine: sglang
+  port: 30078
+  context_len: 65536
+  mamba_strategy: extra_buffer_lazy          # one tracking slot per request instead of two
+  metrics: true                              # the agent workload reads SGLang's token counters
+sweep: {ns: [1, 4, 8, 16, 32], prefix: 8192, max_tokens: 256}
+passk: {suites: [gsm8k, humaneval], tasks: 30, k: 8, conc: 32, max_tokens: 1024}

@@ -1,0 +1,11 @@
+# Site: a shared 8x H200 server (x86_64). Other users run jobs on it: the GPU is never assumed (server.gpu on the
+# command line), and a busy GPU is refused. Data lives on the large disk; SGLang runs from its own venv (no docker:
+# images would fill the shared system disk), vLLM from docker with one GPU by UUID.
+paths:
+  root: /data0/Developer/agentrl             # models/, data/cp/ (harness tests), repos/mimoagent, tools/bin (uv)
+  runs: /data0/Developer/agentrl/runs/perf   # outputs: <runs>/<experiment name>
+  sglang_venv: /data0/Developer/envs/sglang  # tools/install_sglang.sh, then sglang_patch/apply.py
+  client_python: /data0/Developer/envs/ratchet/bin/python3   # PyYAML, aiohttp, tokenizers, pyarrow (pass@k data)
+  vllm_image: vllm/vllm-openai:v0.32.0
+server:
+  docker: {gpus: uuid}                       # vLLM container: --gpus device=<uuid of server.gpu>, port on 127.0.0.1

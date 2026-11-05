@@ -1,0 +1,87 @@
+name: thor_qwen27b_mtp
+label: mtp0
+out_dir: ''
+workloads:
+- sweep
+paths:
+  root: ~/llmbench
+  models: ''
+  runs: ''
+  hf_cache: ~/.cache/huggingface
+  sglang_venv: ''
+  client_python: ~/llmbench/bin/python
+  clients: ''
+  mimoagent: ''
+  vllm_image: ghcr.io/nvidia-ai-iot/vllm:qwen3.8-next-jetson-thor
+model:
+  preset: qwen27b
+  path: nvidia/Qwen3.8-27B-NVFP4
+  revision: ''
+  served_name: ''
+server:
+  engine: vllm
+  gpu: 0
+  port: 8000
+  context_len: 32768
+  mtp: 0
+  max_running: 8
+  mem_fraction: 0.5
+  mamba_ratio: 0.0
+  max_mamba_slots: 0
+  mamba_strategy: extra_buffer_lazy
+  schedule_policy: ''
+  kv_cache_bytes: 0
+  metrics: true
+  extra_args: []
+  env: {}
+  pre_start:
+  - python3 {clients}/memory_balloon.py 4
+  ready_timeout_s: 1200
+  docker:
+    gpus: all
+    runtime: nvidia
+    network: host
+    mounts:
+    - ~/.cache/vllm:/root/.cache/vllm
+    offline: true
+patch:
+  branch_slots: false
+  slot_reserve: 2
+  episode_ttl_s: 0
+  episode_max_pct: 50
+  episode_min_running: 8
+  skip_decode_lock: false
+sweep:
+  ns:
+  - 1
+  - 2
+  - 4
+  - 8
+  prefix: 4096
+  max_tokens: 256
+passk:
+  suites:
+  - gsm8k
+  - humaneval
+  tasks: 30
+  k: 8
+  conc: 32
+  max_tokens: 1024
+gate:
+  enabled: false
+  port: 30079
+  start: 12
+  lo: 4
+  hi: 64
+  live_s: 60
+  tick_s: 10
+  min_hit: 0.7
+agent:
+  rows: ''
+  workers: 32
+  k: 1
+  harness_config: ''
+  judges: 8
+  teacher_dir: ''
+  teacher_prefix: ''
+  teacher_readme: ''

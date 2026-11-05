@@ -1,0 +1,165 @@
+{
+ "w32_patch_hicache": {
+  "wall_s": 3216,
+  "generated_tokens": 934156,
+  "prompt_tokens": 17613380,
+  "cached_prompt_tokens": 17343232,
+  "generated_tokens_per_hour": 1045697,
+  "cached_share": 0.985,
+  "prefill_recomputed": 270148,
+  "episodes": 32,
+  "solved": 12,
+  "exit_status": {
+   "Idle - Fail": 14,
+   "ModelQueryError - Fail": 6,
+   "Idle - Pass": 10,
+   "ModelQueryError - Pass": 2
+  }
+ },
+ "w32_patch_lpm": {
+  "wall_s": 294,
+  "generated_tokens": -8,
+  "prompt_tokens": -122,
+  "cached_prompt_tokens": 0,
+  "generated_tokens_per_hour": -97,
+  "cached_share": -0.0,
+  "prefill_recomputed": -122,
+  "episodes": 32,
+  "solved": 0,
+  "exit_status": {
+   "ModelQueryError - Fail": 32
+  }
+ },
+ "w32_patch_lpm_gate": {
+  "wall_s": 3643,
+  "generated_tokens": -8,
+  "prompt_tokens": -122,
+  "cached_prompt_tokens": 0,
+  "generated_tokens_per_hour": -7,
+  "cached_share": -0.0,
+  "prefill_recomputed": -122,
+  "episodes": 32,
+  "solved": 0,
+  "exit_status": {
+   "ModelQueryError - Fail": 32
+  }
+ },
+ "w32_patch_r1": {
+  "wall_s": 2111,
+  "generated_tokens": 935929,
+  "prompt_tokens": 14738719,
+  "cached_prompt_tokens": 3934784,
+  "generated_tokens_per_hour": 1596089,
+  "cached_share": 0.267,
+  "prefill_recomputed": 10803935,
+  "episodes": 32,
+  "solved": 10,
+  "exit_status": {
+   "Idle - Fail": 14,
+   "Idle - Pass": 8,
+   "ModelQueryError - Fail": 8,
+   "ModelQueryError - Pass": 2
+  }
+ },
+ "w32_patch_r3": {
+  "wall_s": 3848,
+  "generated_tokens": 900690,
+  "prompt_tokens": 16119767,
+  "cached_prompt_tokens": 4902080,
+  "generated_tokens_per_hour": 842641,
+  "cached_share": 0.304,
+  "prefill_recomputed": 11217687,
+  "episodes": 32,
+  "solved": 13,
+  "exit_status": {
+   "Idle - Fail": 14,
+   "Idle - Pass": 9,
+   "ModelQueryError - Fail": 5,
+   "ModelQueryError - Pass": 4
+  }
+ },
+ "w32_patch_slru": {
+  "wall_s": 2247,
+  "generated_tokens": 933140,
+  "prompt_tokens": 12936318,
+  "cached_prompt_tokens": 3790656,
+  "generated_tokens_per_hour": 1495017,
+  "cached_share": 0.293,
+  "prefill_recomputed": 9145662,
+  "episodes": 32,
+  "solved": 12,
+  "exit_status": {
+   "Idle - Fail": 13,
+   "ModelQueryError - Fail": 7,
+   "Idle - Pass": 7,
+   "ModelQueryError - Pass": 5
+  }
+ },
+ "w32_patch_ttl30": {
+  "wall_s": 4250,
+  "generated_tokens": 1001621,
+  "prompt_tokens": 16076305,
+  "cached_prompt_tokens": 4836224,
+  "generated_tokens_per_hour": 848431,
+  "cached_share": 0.301,
+  "prefill_recomputed": 11240081,
+  "episodes": 32,
+  "solved": 7,
+  "exit_status": {
+   "Idle - Fail": 14,
+   "Idle - Pass": 7,
+   "ModelQueryError - Fail": 11
+  }
+ },
+ "w32_patch_ttl30b": {
+  "wall_s": 2038,
+  "generated_tokens": 951491,
+  "prompt_tokens": 15434604,
+  "cached_prompt_tokens": 13256640,
+  "generated_tokens_per_hour": 1680749,
+  "cached_share": 0.859,
+  "prefill_recomputed": 2177964,
+  "episodes": 32,
+  "solved": 11,
+  "exit_status": {
+   "Idle - Fail": 14,
+   "Idle - Pass": 9,
+   "ModelQueryError - Fail": 7,
+   "ModelQueryError - Pass": 2
+  }
+ },
+ "w32_patch_ttl30b_gate": {
+  "wall_s": 2273,
+  "generated_tokens": 995422,
+  "prompt_tokens": 14923410,
+  "cached_prompt_tokens": 13090816,
+  "generated_tokens_per_hour": 1576559,
+  "cached_share": 0.877,
+  "prefill_recomputed": 1832594,
+  "episodes": 32,
+  "solved": 8,
+  "exit_status": {
+   "ModelQueryError - Fail": 7,
+   "Idle - Fail": 17,
+   "Idle - Pass": 6,
+   "ModelQueryError - Pass": 2
+  }
+ },
+ "w32_stock_r1": {
+  "wall_s": 2663,
+  "generated_tokens": 918282,
+  "prompt_tokens": 14249205,
+  "cached_prompt_tokens": 4503744,
+  "generated_tokens_per_hour": 1241387,
+  "cached_share": 0.316,
+  "prefill_recomputed": 9745461,
+  "episodes": 32,
+  "solved": 11,
+  "exit_status": {
+   "Idle - Fail": 13,
+   "Idle - Pass": 9,
+   "ModelQueryError - Fail": 8,
+   "ModelQueryError - Pass": 2
+  }
+ }
+}

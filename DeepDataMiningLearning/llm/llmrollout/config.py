@@ -1,0 +1,267 @@
+"""One typed config for every rollout experiment: a server (engine, model, memory split, patch flags), the workloads
+run against it, and the variants to compare.
+
+    engine    : sglang | vllm
+    workloads : sweep (independent prompts and branches of one shared context) | passk | agent (multi-turn harness)
+
+An experiment file lists `variants`, each a label plus the keys it changes; every variant is resolved, validated and
+run on its own server, one after another on one GPU. A *site* file (configs/sites/) holds what depends on the machine:
+paths, the vLLM image and docker options. The YAML machinery (yamlcfg.py: `defaults:` inheritance, `key.sub=value`
+overrides, typo = error) is the one llmtrain uses, so an experiment is a config file, never an edited line of code.
+
+Merge order: experiment file (with its defaults) -> site file -> the variant's keys -> command-line overrides.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .yamlcfg import deep_merge, from_dict, load_yaml_with_defaults, parse_overrides, save_config, to_dict  # noqa: F401
+
+ENGINES = ("sglang", "vllm")
+WORKLOADS = ("sweep", "passk", "agent")
+PKG = Path(__file__).resolve().parent
+
+# model presets: default checkpoint folder (under paths.models), served name, and the server flags the model needs
+PRESETS = {
+    # Qwen3.8-Flash-Next-FP8: Gated DeltaNet + compressed sparse attention layers, MoE, an MTP head, and a 51 GB
+    # n-gram (PLE / engram) table that stays in host RAM, so the model fits one H200
+    "flashnext": {"dir": "Qwen3.8-Flash-Next-FP8", "name": "Qwen3.8-Flash-Next",
+                  "sglang": ["--kv-cache-dtype", "fp8_e4m3", "--ple-offload-embedding", "--mamba-ssm-dtype", "bfloat16",
+                             "--reasoning-parser", "qwen3", "--tool-call-parser", "qwen3_coder"],
+                  "vllm": ["--moe-backend", "triton", "--kv-cache-dtype", "fp8", "--attention-config.indexer_kv_dtype", "fp8",
+                           "--engram-config", '{"cpu_offload":true}', "--limit-mm-per-prompt", '{"image":0,"video":0}',
+                           "--enable-auto-tool-choice", "--reasoning-parser", "qwen3", "--tool-call-parser", "qwen3_coder"]},
+    # Qwen3.8-27B: dense hybrid (Gated DeltaNet + attention) with an MTP head; e.g. nvidia/Qwen3.8-27B-NVFP4
+    "qwen27b": {"dir": "Qwen3.8-27B", "name": "Qwen3.8-27B",
+                "sglang": ["--mamba-ssm-dtype", "bfloat16", "--reasoning-parser", "qwen3", "--tool-call-parser", "qwen3_coder"],
+                "vllm": ["--mamba-ssm-cache-dtype", "bfloat16", "--enable-auto-tool-choice", "--reasoning-parser", "qwen3",
+                         "--tool-call-parser", "qwen3_coder"]},
+    # MiMo-V2.6-Distill-Qwen-9B: 24 Gated DeltaNet + 8 full-attention layers, dense
+    "mimo9b": {"dir": "MiMo-V2.6-Distill-Qwen-9B", "name": "mimo-9b",
+               "sglang": ["--reasoning-parser", "mimo", "--tool-call-parser", "qwen3_coder"], "vllm": []},
+    # anything else: give model.path and model.served_name, and every flag in server.extra_args
+    "custom": {"dir": "", "name": "model", "sglang": [], "vllm": []},
+}
+
+
+@dataclass
+class PathsSpec:
+    root: str = "~/llmrollout"                        # data root: models/, runs/, data/cp/ (harness tests), repos/, tools/bin/
+    models: str = ""                                  # "" = <root>/models
+    runs: str = ""                                    # "" = <root>/runs; an experiment writes <runs>/<name>
+    hf_cache: str = "~/.cache/huggingface"            # where a Hugging Face model id is loaded from (vLLM docker mounts it)
+    sglang_venv: str = ""                             # engine sglang: tools/install_sglang.sh, then sglang_patch/apply.py
+    client_python: str = ""                           # python for the clients and the gate ("" = the one running this)
+    clients: str = ""                                 # rollout_client.py etc. ("" = llmrollout/clients, else ../mac_inference)
+    mimoagent: str = ""                               # "" = <root>/repos/mimoagent (harness/install_harness.sh)
+    vllm_image: str = "vllm/vllm-openai:v0.32.0"      # e.g. ghcr.io/nvidia-ai-iot/vllm:<tag> on a Jetson
+
+
+@dataclass
+class ModelSpec:
+    preset: str = "flashnext"                         # flashnext | qwen27b | mimo9b | custom (see PRESETS)
+    path: str = ""                                    # local folder, or a Hugging Face id ("" = <paths.models>/<preset dir>)
+    revision: str = ""                                # Hugging Face revision (vLLM --revision)
+    served_name: str = ""                             # "" = the preset's name
+
+
+@dataclass
+class DockerSpec:
+    # how the vLLM container gets the GPU, the network and the model (engine vllm)
+    gpus: str = "uuid"                                # uuid: --gpus device=<uuid of server.gpu> | all (one-GPU boards, Jetson)
+    runtime: str = ""                                 # --runtime (e.g. nvidia on Jetson)
+    network: str = ""                                 # "" = publish 127.0.0.1:<port> | host (vLLM listens on server.port)
+    mounts: list = field(default_factory=list)        # extra "src:dst[:ro]" (~ is expanded), e.g. a compile cache
+    offline: bool = True                              # HF_HUB_OFFLINE=1: load from the cache, never download
+
+
+@dataclass
+class ServerSpec:
+    engine: str = "sglang"                            # sglang | vllm (docker)
+    gpu: int = -1                                     # GPU index; required. A busy GPU is refused (the box may be shared)
+    port: int = 30078
+    context_len: int = 65536
+    mtp: int = 0                                      # MTP draft depth, 0 = off. On a hybrid each draft token keeps a
+                                                      # state snapshot, so deeper MTP leaves fewer concurrent sequences
+    max_running: int = 32                             # sglang --max-running-requests / vllm --max-num-seqs
+    mem_fraction: float = 0.0                         # sglang --mem-fraction-static, vllm --gpu-memory-utilization (0 = default)
+    # sglang: how the memory left after the weights is split. mamba_ratio = state slots : KV (--mamba-full-memory-ratio,
+    # 0 = SGLang's 0.9). Branches of one context want slots (e.g. 3); long multi-turn contexts want KV (the default).
+    mamba_ratio: float = 0.0
+    max_mamba_slots: int = 0                          # --max-mamba-cache-size: pin the slot pool (0 = sized by SGLang)
+    mamba_strategy: str = "extra_buffer_lazy"         # --mamba-radix-cache-strategy: extra_buffer | extra_buffer_lazy | no_buffer
+    schedule_policy: str = ""                         # sglang --schedule-policy ("" = fcfs); lpm with episode retention
+    kv_cache_bytes: int = 0                           # vllm --kv-cache-memory: vLLM's default KV budget is small on one card
+    metrics: bool = True                              # sglang --enable-metrics (the agent workload reads the counters)
+    extra_args: list = field(default_factory=list)    # appended verbatim (later flags win)
+    env: dict = field(default_factory=dict)           # extra environment for the server process (or container)
+    pre_start: list = field(default_factory=list)     # shell commands run before each start; {clients} = the clients folder
+    post_stop: list = field(default_factory=list)     # shell commands run after each stop (e.g. give memory back)
+    ready_timeout_s: int = 1200                       # loading Flash-Next takes 3-4 min
+    docker: DockerSpec = field(default_factory=DockerSpec)
+
+
+@dataclass
+class PatchSpec:
+    # sglang_patch/apply.py, installed once in paths.sglang_venv; these only set its flags for the server process
+    branch_slots: bool = False                        # SGLANG_BRANCH_SLOT_ACCOUNTING: admit on real free state slots
+    slot_reserve: int = 2                             # SGLANG_BRANCH_SLOT_RESERVE: slots kept free for new checkpoints
+    episode_ttl_s: int = 0                            # SGLANG_EPISODE_KV_TTL: keep a finished turn's prefix this long (0 = off)
+    episode_max_pct: int = 50                         # SGLANG_EPISODE_KV_MAX_PCT: retained share of the KV pool
+    episode_min_running: int = 8                      # SGLANG_EPISODE_KV_MIN_RUNNING: below this, retention gives way
+    skip_decode_lock: bool = False                    # SGLang's own SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK (frees one slot per request)
+
+
+@dataclass
+class SweepSpec:
+    # clients/rollout_client.py: N independent short prompts, and N samples (T=0.7) of one shared `prefix`-token context
+    ns: list = field(default_factory=lambda: [1, 4, 8, 16, 32])
+    prefix: int = 8192
+    max_tokens: int = 256
+
+
+@dataclass
+class PassKSpec:
+    # clients/passk_eval.py: k sampled answers per task, verified (GSM8K answer, HumanEval unit tests); needs the two
+    # datasets in the local Hugging Face cache
+    suites: list = field(default_factory=lambda: ["gsm8k", "humaneval"])
+    tasks: int = 30
+    k: int = 8
+    conc: int = 32                                    # requests in flight
+    max_tokens: int = 1024
+
+
+@dataclass
+class GateSpec:
+    # gate.py between the agent harness and the server: bounds live episodes, AIMD on the prefix-cache hit rate
+    enabled: bool = False
+    port: int = 30079
+    start: int = 12                                   # initial bound L
+    lo: int = 4
+    hi: int = 64
+    live_s: float = 60                                # an episode stays live this long after its last request (tool time)
+    tick_s: float = 10
+    min_hit: float = 0.7                              # hit rate below this halves L
+
+
+@dataclass
+class AgentSpec:
+    # harness/: mimoagent + the cptool task (tools in a Docker sandbox, hidden-test grading); see harness/README.md
+    rows: str = ""                                    # dataset JSONL (dataset_type cptool); required for workload agent
+    workers: int = 32                                 # episodes at a time: size it to the KV pool, not to the CPUs
+    k: int = 1                                        # episodes per row
+    harness_config: str = ""                          # "" = harness/configs/cptool-api.yaml
+    judges: int = 8                                   # judge containers for this run (CPTOOL_JUDGES)
+    teacher_dir: str = ""                             # also copy the trajectories to <teacher_dir>/<teacher_prefix><label>
+    teacher_prefix: str = ""
+    teacher_readme: str = ""                          # a README.md copied next to them
+
+
+@dataclass
+class Spec:
+    name: str = "rollout"
+    label: str = ""                                   # the variant; set from `variants` ("" = name)
+    out_dir: str = ""                                 # "" = <paths.runs>/<name>
+    workloads: list = field(default_factory=lambda: ["sweep"])   # run in this order against each variant's server
+    paths: PathsSpec = field(default_factory=PathsSpec)
+    model: ModelSpec = field(default_factory=ModelSpec)
+    server: ServerSpec = field(default_factory=ServerSpec)
+    patch: PatchSpec = field(default_factory=PatchSpec)
+    sweep: SweepSpec = field(default_factory=SweepSpec)
+    passk: PassKSpec = field(default_factory=PassKSpec)
+    gate: GateSpec = field(default_factory=GateSpec)
+    agent: AgentSpec = field(default_factory=AgentSpec)
+
+    # ---- resolved paths and names
+    def root(self) -> Path:
+        return Path(self.paths.root).expanduser()
+
+    def out(self) -> Path:
+        return Path(self.out_dir or Path(self.paths.runs or self.root() / "runs") / self.name).expanduser()
+
+    def model_ref(self) -> str:
+        """A local checkpoint folder, or a Hugging Face model id."""
+        if self.model.path:
+            local = self.model.path.startswith(("/", "~", "."))
+            return str(Path(self.model.path).expanduser().resolve()) if local else self.model.path
+        return str(Path(self.paths.models or self.root() / "models").expanduser() / PRESETS[self.model.preset]["dir"])
+
+    def model_is_local(self) -> bool:
+        return self.model_ref().startswith("/")
+
+    def hf_cache(self) -> Path:
+        return Path(self.paths.hf_cache).expanduser()
+
+    def tokenizer_json(self) -> str:
+        """tokenizer.json of the model: in its folder, or in the Hugging Face cache snapshot of the id."""
+        if self.model_is_local():
+            return str(Path(self.model_ref()) / "tokenizer.json")
+        snaps = self.hf_cache() / "hub" / f"models--{self.model_ref().replace('/', '--')}" / "snapshots"
+        cands = [snaps / self.model.revision] if self.model.revision else sorted(snaps.glob("*"), key=lambda p: p.stat().st_mtime)
+        for c in reversed(cands):
+            if (c / "tokenizer.json").exists():
+                return str(c / "tokenizer.json")
+        return str(snaps / "<not in the cache>/tokenizer.json")
+
+    def served_name(self) -> str:
+        return self.model.served_name or PRESETS[self.model.preset]["name"]
+
+    def clients(self) -> Path:
+        if self.paths.clients:
+            return Path(self.paths.clients).expanduser()
+        return PKG / "clients" if (PKG / "clients").is_dir() else PKG.parent / "mac_inference"
+
+    def mimoagent(self) -> Path:
+        return Path(self.paths.mimoagent or self.root() / "repos/mimoagent").expanduser()
+
+
+def validate(spec: Spec) -> None:
+    s = spec.server
+    if s.engine not in ENGINES:
+        raise ValueError(f"server.engine {s.engine!r} not in {ENGINES}")
+    if spec.model.preset not in PRESETS:
+        raise ValueError(f"model.preset {spec.model.preset!r} not in {sorted(PRESETS)}")
+    if spec.model.preset == "custom" and not (spec.model.path and spec.model.served_name):
+        raise ValueError("model.preset custom needs model.path and model.served_name")
+    bad = [w for w in spec.workloads if w not in WORKLOADS]
+    if bad:
+        raise ValueError(f"workloads {bad} not in {WORKLOADS}")
+    if s.gpu < 0:
+        raise ValueError("server.gpu is required (e.g. server.gpu=0 on the command line)")
+    if s.engine == "sglang" and not spec.paths.sglang_venv:
+        raise ValueError("engine sglang needs paths.sglang_venv (a site file sets it; tools/install_sglang.sh makes it)")
+    if s.engine == "sglang" and not spec.model_is_local():
+        raise ValueError("engine sglang loads a local folder: set model.path to the checkpoint folder")
+    if s.docker.gpus not in ("uuid", "all") or s.docker.network not in ("", "host"):
+        raise ValueError("server.docker.gpus is uuid | all, server.docker.network is '' | host")
+    if "agent" in spec.workloads and not spec.agent.rows:
+        raise ValueError("workload agent needs agent.rows (a cptool dataset JSONL)")
+    if (spec.patch.branch_slots or spec.patch.episode_ttl_s or spec.patch.skip_decode_lock) and s.engine != "sglang":
+        raise ValueError("patch.* applies to SGLang only")
+    if spec.patch.episode_ttl_s and s.schedule_policy != "lpm":
+        raise ValueError("patch.episode_ttl_s needs server.schedule_policy: lpm (returning episodes first)")
+    if spec.gate.enabled and "agent" not in spec.workloads:
+        raise ValueError("gate.enabled only applies to the agent workload")
+
+
+def load_specs(path: str, overrides: list[str] | None = None, site: str | None = None) -> list[Spec]:
+    """One Spec per variant: experiment file (with its `defaults:`) -> site file -> the variant's keys -> command-line
+    overrides. An experiment without `variants` is a single variant labelled by its name."""
+    raw = load_yaml_with_defaults(path)
+    if site:
+        site_raw = load_yaml_with_defaults(site)
+        site_raw.pop("variants", None)
+        raw = deep_merge(raw, site_raw)
+    variants = raw.pop("variants", None) or [{}]
+    cli = parse_overrides(overrides or [])
+    specs = []
+    for v in variants:
+        spec = from_dict(Spec, deep_merge(deep_merge(raw, dict(v)), cli))
+        spec.label = spec.label or spec.name
+        validate(spec)
+        specs.append(spec)
+    labels = [s.label for s in specs]
+    if len(set(labels)) != len(labels):
+        raise ValueError(f"variant labels must be unique: {labels}")
+    return specs

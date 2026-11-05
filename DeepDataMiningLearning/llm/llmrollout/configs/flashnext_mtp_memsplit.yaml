@@ -1,0 +1,16 @@
+# MTP depth and the KV / state-slot split on Flash-Next, one H200, stock and patched SGLang.
+# On a hybrid model MTP verification keeps a DeltaNet state snapshot per draft token (SGLang's intermediate state cache,
+# sized by the running-request cap), so deeper MTP leaves fewer slots and fewer concurrent sequences. The default split
+# also gives KV far more than an 8K-context branch load needs; mamba_ratio 3 moves it to state slots.
+#   python -m llmrollout -c llmrollout/configs/flashnext_mtp_memsplit.yaml --site llmrollout/configs/sites/h200_shared.yaml server.gpu=6
+defaults: [base.yaml]
+name: flashnext_mtp_memsplit
+workloads: [sweep]
+server: {mem_fraction: 0.95}
+variants:
+  - {label: stock_mtp1, server: {mtp: 1}}
+  - {label: patched_mtp1, server: {mtp: 1}, patch: {branch_slots: true}}
+  - {label: patched_mtp3, server: {mtp: 3}, patch: {branch_slots: true}}
+  - {label: stock_mtp1_ratio3, server: {mtp: 1, mamba_ratio: 3}}
+  - {label: patched_mtp1_ratio3, server: {mtp: 1, mamba_ratio: 3}, patch: {branch_slots: true}}
+  - {label: patched_mtp0, server: {mtp: 0, mem_fraction: 0.94}, patch: {branch_slots: true}}

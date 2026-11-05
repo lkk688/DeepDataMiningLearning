@@ -1,0 +1,19 @@
+# Where the state slots go, on MiMo-V2.6-Distill-Qwen-9B: branches of one 20K-token context, with the slot pool pinned
+# to 64 (the budget Flash-Next has on one H200) so slots bind as they do there. Stock caps running requests at
+# pool / (3 + tracking slots) whatever the sharing; the patch counts only what each branch must own.
+#   python -m llmrollout -c llmrollout/configs/mimo9b_branch_slots.yaml --site llmrollout/configs/sites/h200_shared.yaml server.gpu=6
+defaults: [base.yaml]
+name: mimo9b_branch_slots
+model: {preset: mimo9b}
+workloads: [sweep]
+server:
+  port: 30076
+  mem_fraction: 0.85
+  max_running: 96
+  max_mamba_slots: 64
+sweep: {ns: [16, 32, 64, 96], prefix: 20000, max_tokens: 512}
+variants:
+  - {label: extra_buffer, server: {mamba_strategy: extra_buffer}}     # 5 slots/request -> cap 12
+  - {label: lazy}                                                      # 4 slots/request -> cap 16
+  - {label: lazy_skiplock, patch: {skip_decode_lock: true}}            # 3 slots/request -> cap 21
+  - {label: patched, patch: {branch_slots: true}}                      # 2 slots/request -> cap 32

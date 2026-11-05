@@ -1,0 +1,8 @@
+# agentrl/py-judge:0 - Python (and C++) stdin/stdout judge for LiveCodeBench-style tests (lcb_runner.py).
+# LCB's testing_util needs Python >= 3.11 (sys.set_int_max_str_digits) and numpy. Debian bookworm: g++ 12 for C++.
+FROM python:3.12-slim
+RUN sed -i 's|deb.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources \
+ && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends g++ procps \
+ && rm -rf /var/lib/apt/lists/* \
+ && pip install --no-cache-dir -i https://mirrors.aliyun.com/pypi/simple numpy
+WORKDIR /work

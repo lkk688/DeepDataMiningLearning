@@ -1,0 +1,17 @@
+# Qwen3.8-27B (NVFP4) on a Jetson Thor with vLLM: MTP depth under branched and independent load.
+# The 27B is a dense hybrid (Gated DeltaNet + attention). Decode on Thor is bandwidth-bound (~273 GB/s), so MTP should
+# help one stream a lot; the question is where batching overtakes it, as it did at ~16 sequences on an H200.
+#   python -m llmrollout -c llmrollout/configs/thor_qwen27b_mtp.yaml --site llmrollout/configs/sites/jetson_thor.yaml
+defaults: [base.yaml]
+name: thor_qwen27b_mtp
+model: {preset: qwen27b, path: nvidia/Qwen3.8-27B-NVFP4}   # Hugging Face id, loaded from the cache
+workloads: [sweep]
+server:
+  engine: vllm
+  context_len: 32768
+  max_running: 8
+  mem_fraction: 0.5          # of the 128 GB shared with the CPU: weights ~17 GB, the rest KV and state
+sweep: {ns: [1, 2, 4, 8], prefix: 4096, max_tokens: 256}
+variants:
+  - {label: mtp0, server: {mtp: 0}}
+  - {label: mtp3, server: {mtp: 3}}

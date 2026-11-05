@@ -1,0 +1,24 @@
+# Multi-turn agent episodes on Flash-Next, one H200: the cptool harness (harness/README.md) runs every problem of
+# agent.rows to completion. Long, distinct contexts make KV the binding budget here, not state slots: with 32 workers
+# episodes evict each other's cached contexts and every turn re-prefills its history. The variants compare what keeps
+# contexts resident: more KV (fewer workers), the patch, episode retention across tool calls, and the episode gate.
+#   python -m llmrollout -c llmrollout/configs/flashnext_agent.yaml --site llmrollout/configs/sites/h200_shared.yaml server.gpu=6 agent.rows=problems.jsonl
+#   (rows: harness/cptool_env.py prep, or tools/pick_rows.py from an earlier run)
+defaults: [base.yaml]
+name: flashnext_agent
+workloads: [agent]
+server:
+  mtp: 0
+  max_running: 64
+  mem_fraction: 0.92          # leaves room for concurrent long prefills (0.94 ran out of activation memory, patched)
+agent: {workers: 32, k: 1}
+variants:
+  - {label: stock}
+  - {label: patched, patch: {branch_slots: true}}
+  - label: patched_retain30
+    server: {schedule_policy: lpm}                   # returning episodes (long cached prefix) are admitted first
+    patch: {branch_slots: true, episode_ttl_s: 30}   # keep a finished turn's prefix 30 s, while the tool runs
+  - label: patched_retain30_gate
+    server: {schedule_policy: lpm}
+    patch: {branch_slots: true, episode_ttl_s: 30}
+    gate: {enabled: true, start: 12, live_s: 60, min_hit: 0.7}   # bound live episodes, AIMD on the cache hit rate

@@ -1,0 +1,17 @@
+# Flash-Next on one H200 with vLLM 0.32 (docker): MTP depth, for comparison with SGLang.
+# vLLM keeps one state per request and checkpoints DeltaNet state only at 3,200-token block ends: many sequences fit,
+# but every new branch recomputes the tail of its context (3-6 s to the first token on a fresh 8K context).
+#   python -m llmrollout -c llmrollout/configs/flashnext_vllm.yaml --site llmrollout/configs/sites/h200_shared.yaml server.gpu=2
+defaults: [base.yaml]
+name: flashnext_vllm
+workloads: [sweep, passk]
+server:
+  engine: vllm
+  port: 30072
+  mem_fraction: 0.95
+  kv_cache_bytes: 10500000000   # vLLM's default leaves ~4.5 GiB of KV on one card (5 sequences); give it the rest
+passk: {conc: 8, suites: [determinism, gsm8k, humaneval]}
+variants:
+  - {label: vllm_mtp3, server: {mtp: 3}}    # fastest for one stream (326 tok/s)
+  - {label: vllm_mtp1, server: {mtp: 1}}    # best at ~16 in flight
+  - {label: vllm_mtp0, server: {mtp: 0}}    # best at 32+ in flight

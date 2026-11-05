@@ -1,0 +1,21 @@
+# Site: an NVIDIA Jetson AGX Thor developer kit (JetPack 7 / L4T R38, aarch64, one GPU, 128 GB unified memory).
+# vLLM runs from NVIDIA's Jetson container; models load offline from the Hugging Face cache, which is shared: nothing
+# is downloaded into it or removed from it. No sudo: pooled GPU memory is returned by memory pressure (pre_start).
+paths:
+  root: ~/llmbench                           # outputs: ~/llmbench/runs/<experiment name>
+  hf_cache: ~/.cache/huggingface
+  client_python: ~/llmbench/bin/python       # venv with tokenizers and PyYAML
+  vllm_image: ghcr.io/nvidia-ai-iot/vllm:qwen3.8-next-jetson-thor   # NVIDIA's Jetson build of vLLM (0.28.1rc1)
+server:
+  engine: vllm
+  gpu: 0
+  port: 8000
+  docker:
+    gpus: all
+    runtime: nvidia
+    network: host
+    mounts: ["~/.cache/vllm:/root/.cache/vllm"]   # torch.compile / CUDA graph cache, reused across starts
+  # vLLM checks free memory with cudaMemGetInfo, which on Jetson reports only MemFree; after a CUDA process exits the
+  # driver can keep tens of GB pooled. Allocating ordinary memory until 4 GiB remain makes the kernel hand it back.
+  pre_start: ["python3 {clients}/memory_balloon.py 4"]
+  post_stop: ["python3 {clients}/memory_balloon.py 4"]   # and give it back when done: the board may be shared
