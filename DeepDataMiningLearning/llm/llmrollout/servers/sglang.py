@@ -50,6 +50,8 @@ class SGLangServer(Server):
             cmd += ["--schedule-policy", s.schedule_policy]
         if s.metrics:
             cmd += ["--enable-metrics"]
+        if s.cache_report:
+            cmd += ["--enable-cache-report"]
         if s.mtp:
             cmd += ["--speculative-algorithm", "NEXTN", "--speculative-num-steps", str(s.mtp),
                     "--speculative-eagle-topk", "1", "--speculative-num-draft-tokens", str(s.mtp + 1)]

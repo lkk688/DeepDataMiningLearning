@@ -10,18 +10,46 @@ generated tokens at 32 workers). The gate bounds the number of live episodes ins
     than L episodes are live;
   - a request the upstream fails (connection error or 5xx) does not keep its episode live, so a dead server makes
     requests fail fast instead of queueing behind episodes that will never be cached;
-  - L adapts by AIMD on the server's prefix-cache hit rate over the last --tick-s seconds: halve it when the hit
-    rate falls below --min-hit (episodes are evicting each other), add one when episodes are waiting and the hit
-    rate is healthy.
+  - L adapts by AIMD every --tick-s seconds on a thrash signal: halve it when the signal says episodes are evicting
+    each other, add one when episodes are waiting and the signal is healthy.
 
-Episodes are keyed by a hash of their first two messages (system prompt and task), so it assumes one episode per
-task; a harness running several rollouts of one task should send an X-Episode-Id header instead.
+Signals (--signal):
+  reuse (default)  the share of reusable prefix that was not served from the cache. A request whose messages extend an
+                   earlier request of the same episode could reuse that request's prompt + completion; the server
+                   reports what it actually reused (usage.prompt_tokens_details.cached_tokens, which needs SGLang
+                   --enable-cache-report or vLLM --enable-prompt-tokens-details). Lost / reusable above --max-loss
+                   halves L. First turns and sibling branches reuse nothing they could have, so they do not count.
+  hit              the server's overall prefix-cache hit rate (/metrics) below --min-hit halves L. Cold first turns
+                   lower it too, so it over-throttles; kept for servers that cannot report per-request reuse.
+
+Episodes are keyed by a hash of their first two messages (system prompt and task), or an X-Episode-Id header. The
+branches of one failure state share both messages, so they are one group: admitted together, and counted once.
 
 python -m llmrollout.gate --upstream http://127.0.0.1:30078 --port 30079 --log gate.log
 (or run gate.py directly; the agent workload starts it when gate.enabled is set)
 """
 import argparse, asyncio, hashlib, json, time
 from aiohttp import ClientSession, ClientTimeout, web
+
+
+def digest(messages) -> str:
+    return hashlib.sha1(json.dumps(messages, sort_keys=True).encode()).hexdigest()
+
+
+def usage_of(body: bytes):
+    """The usage block of a chat completion, streamed (last SSE event that has one) or not."""
+    text = body.decode(errors="replace").strip()
+    try:
+        if not text.startswith("data:"):
+            return json.loads(text).get("usage")
+        for line in reversed(text.splitlines()):
+            if line.startswith("data:") and '"usage"' in line and line[5:].strip() != "[DONE]":
+                u = json.loads(line[5:]).get("usage")
+                if u:
+                    return u
+    except ValueError:
+        pass
+    return None
 
 
 class Gate:
@@ -32,7 +60,32 @@ class Gate:
         self.in_flight = {}          # episode -> requests in flight
         self.waiting = 0
         self.cond = asyncio.Condition()
-        self.prev = None             # (prompt_tokens_total, cached_tokens_total) at the previous tick
+        self.prev = None             # hit signal: (prompt_tokens_total, cached_tokens_total) at the previous tick
+        self.seen = {}               # reuse signal: episode -> {message-list length: {digest: prompt + completion tokens}}
+        self.reusable = self.lost = 0   # reuse signal, this tick
+
+    def expected(self, ep, messages) -> int:
+        """Tokens this request could have reused: the longest earlier request of the episode whose messages it extends."""
+        best = 0
+        for n, digests in self.seen.get(ep, {}).items():
+            if n < len(messages):
+                best = max(best, digests.get(digest(messages[:n]), 0))
+        return best
+
+    def observe(self, ep, messages, usage, expected) -> None:
+        if not usage:
+            return
+        prompt, completion = usage.get("prompt_tokens") or 0, usage.get("completion_tokens") or 0
+        cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+        if expected and cached is not None:
+            expected = min(expected, prompt)
+            self.reusable += expected
+            self.lost += max(0, expected - cached)
+        by_len = self.seen.setdefault(ep, {})
+        by_len.setdefault(len(messages), {})[digest(messages)] = prompt + completion
+        if sum(len(d) for d in by_len.values()) > 256:          # bound the memory per episode: keep the longest
+            for n in sorted(by_len)[: len(by_len) // 2]:
+                by_len.pop(n)
 
     def live(self, now):
         return {e for e, t in self.last_seen.items() if self.in_flight.get(e) or now - t < self.a.live_s}
@@ -73,27 +126,35 @@ class Gate:
     async def tick(self, session, log):
         while True:
             await asyncio.sleep(self.a.tick_s)
-            try:
-                cur = await self.counters(session)
-            except Exception as e:
-                print(json.dumps({"t": round(time.time()), "metrics_error": str(e)[:100]}), file=log, flush=True)
-                continue
-            hit = None
-            if self.prev is not None:
-                prompt, cached = cur[0] - self.prev[0], cur[1] - self.prev[1]
-                if prompt >= self.a.min_prompt:
-                    hit = cached / prompt
-            self.prev = cur
+            signal, bad = None, False
+            if self.a.signal == "reuse":
+                if self.reusable >= self.a.min_tokens:
+                    signal = self.lost / self.reusable
+                    bad = signal > self.a.max_loss
+                self.reusable = self.lost = 0
+            else:
+                try:
+                    cur = await self.counters(session)
+                except Exception as e:
+                    print(json.dumps({"t": round(time.time()), "metrics_error": str(e)[:100]}), file=log, flush=True)
+                    continue
+                if self.prev is not None:
+                    prompt, cached = cur[0] - self.prev[0], cur[1] - self.prev[1]
+                    if prompt >= self.a.min_tokens:
+                        signal = cached / prompt
+                        bad = signal < self.a.min_hit
+                self.prev = cur
             async with self.cond:
                 old = self.limit
-                if hit is not None and hit < self.a.min_hit:
+                if bad:
                     self.limit = max(self.a.lo, self.limit // 2)
-                elif self.waiting and (hit is None or hit >= self.a.min_hit):
+                elif self.waiting:
                     self.limit = min(self.a.hi, self.limit + 1)
                 self.cond.notify_all()
                 live = len(self.live(time.monotonic()))
             print(json.dumps({"t": round(time.time()), "limit": self.limit, "prev_limit": old, "live": live,
-                              "waiting": self.waiting, "hit": None if hit is None else round(hit, 3)}), file=log, flush=True)
+                              "waiting": self.waiting, self.a.signal: None if signal is None else round(signal, 3)}),
+                  file=log, flush=True)
 
 
 async def main():
@@ -101,8 +162,11 @@ async def main():
     ap.add_argument("--upstream", default="http://127.0.0.1:30078"); ap.add_argument("--port", type=int, default=30079)
     ap.add_argument("--start", type=int, default=12); ap.add_argument("--lo", type=int, default=4)
     ap.add_argument("--hi", type=int, default=64); ap.add_argument("--live-s", type=float, default=60)
-    ap.add_argument("--tick-s", type=float, default=10); ap.add_argument("--min-hit", type=float, default=0.7)
-    ap.add_argument("--min-prompt", type=int, default=20000, help="prompt tokens a tick needs before its hit rate counts")
+    ap.add_argument("--tick-s", type=float, default=10)
+    ap.add_argument("--signal", choices=("reuse", "hit"), default="reuse")
+    ap.add_argument("--max-loss", type=float, default=0.25, help="reuse: lost / reusable above this halves L")
+    ap.add_argument("--min-hit", type=float, default=0.7, help="hit: a prefix-cache hit rate below this halves L")
+    ap.add_argument("--min-tokens", type=int, default=20000, help="tokens a tick needs before its signal counts")
     ap.add_argument("--log", default="gate.log")
     a = ap.parse_args()
     gate, log = Gate(a), open(a.log, "a")
@@ -110,13 +174,15 @@ async def main():
 
     async def proxy(request):
         raw = await request.read()
-        ep = None
+        ep, messages, expected, body = None, [], 0, []
         if request.path.endswith("/chat/completions"):
             try:
-                ep = gate.key(json.loads(raw), request.headers)
+                req = json.loads(raw)
+                ep, messages = gate.key(req, request.headers), req.get("messages", [])
             except ValueError:
                 ep = None
         if ep is not None:
+            expected = gate.expected(ep, messages)
             await gate.admit(ep)
         ok = False
         try:
@@ -125,10 +191,15 @@ async def main():
                 resp = web.StreamResponse(status=up.status, headers={k: v for k, v in up.headers.items()
                                                                      if k.lower() not in ("content-length", "transfer-encoding", "content-encoding")})
                 await resp.prepare(request)
+                size = 0
                 async for chunk in up.content.iter_any():
                     await resp.write(chunk)
+                    if ep is not None and size < 8 << 20:            # keep the reply to read its usage
+                        body.append(chunk); size += len(chunk)
                 await resp.write_eof()
                 ok = up.status < 500
+                if ok and ep is not None:
+                    gate.observe(ep, messages, usage_of(b"".join(body)), expected)
                 return resp
         finally:
             if ep is not None:

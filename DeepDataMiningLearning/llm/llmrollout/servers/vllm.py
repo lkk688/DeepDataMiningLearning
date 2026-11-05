@@ -42,6 +42,8 @@ class VLLMServer(Server):
                 "--enable-prefix-caching", *PRESETS[sp.model.preset]["vllm"]]
         if s.mem_fraction:
             cmd += ["--gpu-memory-utilization", str(s.mem_fraction)]
+        if s.cache_report:
+            cmd += ["--enable-prompt-tokens-details"]
         if s.kv_cache_bytes:
             cmd += ["--kv-cache-memory", str(s.kv_cache_bytes)]
         if s.mtp:

@@ -1,0 +1,29 @@
+# Branched rollouts on Flash-Next, one H200: continue failed agent episodes from their failure states (a turn cut off
+# at the length limit, or a bash error), m = 4 branches per state, each replayed in a fresh sandbox and continued for
+# up to the rest of its 65,536-token budget, graded on hidden tests. The m branches of a state share its whole prefix
+# and run together; each then diverges over many tool turns. This is the branching harvest of agentic RL, and the
+# load the engine changes are for: shared prefixes (KV), one state slot per running branch, and a recurrent state that
+# must be forked at the branch point. Metric: problems rescued per GPU-hour.
+#   python harness/branch.py states <earlier run> --rows <dataset> --tokenizer <model>/tokenizer.json \
+#       --budget 65536 --kinds trunc,error --best-per-problem 1 --max-per-rollout 1 --out states.jsonl
+#   python -m llmrollout -c llmrollout/configs/flashnext_branch_rescue.yaml --site llmrollout/configs/sites/h200_shared.yaml \
+#       server.gpu=6 branch.states=$PWD/states.jsonl
+defaults: [base.yaml]
+name: flashnext_branch_rescue
+workloads: [branch]
+server:
+  mtp: 0
+  max_running: 64
+  mem_fraction: 0.92                    # as the agent runs: room for concurrent long prefills
+branch: {m: 4, workers: 32}
+variants:
+  - {label: sglang_stock}
+  - label: sglang_patched_retain
+    server: {schedule_policy: lpm}
+    patch: {branch_slots: true, episode_ttl_s: 30}
+  - label: sglang_patched_retain_gate
+    server: {schedule_policy: lpm}
+    patch: {branch_slots: true, episode_ttl_s: 30}
+    gate: {enabled: true, signal: reuse, start: 12, live_s: 60, max_loss: 0.25}   # a group = the branches of a state
+  - label: vllm
+    server: {engine: vllm, port: 30072, mem_fraction: 0.95, kv_cache_bytes: 10500000000}

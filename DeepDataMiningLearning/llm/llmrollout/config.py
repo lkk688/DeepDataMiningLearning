@@ -3,6 +3,7 @@ run against it, and the variants to compare.
 
     engine    : sglang | vllm
     workloads : sweep (independent prompts and branches of one shared context) | passk | agent (multi-turn harness)
+                | branch (m continuations of each failure state of earlier agent episodes)
 
 An experiment file lists `variants`, each a label plus the keys it changes; every variant is resolved, validated and
 run on its own server, one after another on one GPU. A *site* file (configs/sites/) holds what depends on the machine:
@@ -19,7 +20,7 @@ from pathlib import Path
 from .yamlcfg import deep_merge, from_dict, load_yaml_with_defaults, parse_overrides, save_config, to_dict  # noqa: F401
 
 ENGINES = ("sglang", "vllm")
-WORKLOADS = ("sweep", "passk", "agent")
+WORKLOADS = ("sweep", "passk", "agent", "branch")
 PKG = Path(__file__).resolve().parent
 
 # model presets: default checkpoint folder (under paths.models), served name, and the server flags the model needs
@@ -94,6 +95,8 @@ class ServerSpec:
     schedule_policy: str = ""                         # sglang --schedule-policy ("" = fcfs); lpm with episode retention
     kv_cache_bytes: int = 0                           # vllm --kv-cache-memory: vLLM's default KV budget is small on one card
     metrics: bool = True                              # sglang --enable-metrics (the agent workload reads the counters)
+    cache_report: bool = True                         # cached tokens in each response's usage (the gate's reuse signal):
+                                                      # sglang --enable-cache-report, vllm --enable-prompt-tokens-details
     extra_args: list = field(default_factory=list)    # appended verbatim (later flags win)
     env: dict = field(default_factory=dict)           # extra environment for the server process (or container)
     pre_start: list = field(default_factory=list)     # shell commands run before each start; {clients} = the clients folder
@@ -142,7 +145,10 @@ class GateSpec:
     hi: int = 64
     live_s: float = 60                                # an episode stays live this long after its last request (tool time)
     tick_s: float = 10
-    min_hit: float = 0.7                              # hit rate below this halves L
+    signal: str = "reuse"                             # reuse: share of reusable prefix lost (needs server.cache_report)
+                                                      # | hit: overall prefix-cache hit rate (cold first turns lower it)
+    max_loss: float = 0.25                            # reuse: lost / reusable above this halves L
+    min_hit: float = 0.7                              # hit: hit rate below this halves L
 
 
 @dataclass
@@ -159,6 +165,18 @@ class AgentSpec:
 
 
 @dataclass
+class BranchSpec:
+    # harness/branch.py: continue earlier failed agent episodes from their failure states (a turn cut off at the
+    # length limit, or a bash error), m branches per state, each replayed in a fresh sandbox. Branches of a state share
+    # its whole prefix (often 20-50K tokens), and each continues for many tool turns: the branched-rollout load.
+    states: str = ""                                  # states JSONL (harness/branch.py states ...); required
+    m: int = 4                                        # branches per state
+    workers: int = 32                                 # continuations at a time (the m branches of a state run together)
+    harness_config: str = ""                          # "" = harness/configs/cptool-api.yaml
+    judges: int = 8
+
+
+@dataclass
 class Spec:
     name: str = "rollout"
     label: str = ""                                   # the variant; set from `variants` ("" = name)
@@ -172,6 +190,7 @@ class Spec:
     passk: PassKSpec = field(default_factory=PassKSpec)
     gate: GateSpec = field(default_factory=GateSpec)
     agent: AgentSpec = field(default_factory=AgentSpec)
+    branch: BranchSpec = field(default_factory=BranchSpec)
 
     # ---- resolved paths and names
     def root(self) -> Path:
@@ -233,6 +252,10 @@ def validate(spec: Spec) -> None:
         raise ValueError("engine sglang needs paths.sglang_venv (a site file sets it; tools/install_sglang.sh makes it)")
     if s.engine == "sglang" and not spec.model_is_local():
         raise ValueError("engine sglang loads a local folder: set model.path to the checkpoint folder")
+    if spec.gate.signal not in ("reuse", "hit"):
+        raise ValueError("gate.signal is reuse | hit")
+    if spec.gate.enabled and spec.gate.signal == "reuse" and not s.cache_report:
+        raise ValueError("gate.signal reuse needs server.cache_report")
     if s.docker.gpus not in ("uuid", "all") or s.docker.network not in ("", "host"):
         raise ValueError("server.docker.gpus is uuid | all, server.docker.network is '' | host")
     if "agent" in spec.workloads and not spec.agent.rows:
@@ -241,8 +264,10 @@ def validate(spec: Spec) -> None:
         raise ValueError("patch.* applies to SGLang only")
     if spec.patch.episode_ttl_s and s.schedule_policy != "lpm":
         raise ValueError("patch.episode_ttl_s needs server.schedule_policy: lpm (returning episodes first)")
-    if spec.gate.enabled and "agent" not in spec.workloads:
-        raise ValueError("gate.enabled only applies to the agent workload")
+    if "branch" in spec.workloads and not spec.branch.states:
+        raise ValueError("workload branch needs branch.states (harness/branch.py states ...)")
+    if spec.gate.enabled and not {"agent", "branch"} & set(spec.workloads):
+        raise ValueError("gate.enabled only applies to the agent and branch workloads")
 
 
 def load_specs(path: str, overrides: list[str] | None = None, site: str | None = None) -> list[Spec]:

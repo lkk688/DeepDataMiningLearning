@@ -8,6 +8,8 @@
   agent   agent.jsonl + agent_<label>/results.jsonl: wall time, generated tokens per hour, share of prompt tokens
           served from the cache, prefill recomputed, solved episodes. "ModelQueryError" episodes ran out of context;
           the harness still grades their last solution.
+  branch  branch.jsonl + branch_<label>.jsonl: continuations, solved, states and problems rescued (any branch passes),
+          rescued problems per GPU-hour, generated tokens per hour, cached share of prompt tokens.
 
     python -m llmrollout.summarize <out_dir>
 """
@@ -51,7 +53,7 @@ def jsonl(path: Path):
 
 def main(out: Path):
     labels = [p.name[:-5] for p in sorted(out.glob("*.done"))]
-    sweep, passk, agent = defaultdict(dict), defaultdict(list), {}
+    sweep, passk, agent, branch = defaultdict(dict), defaultdict(list), {}, {}
     for r in jsonl(out / "rollouts.jsonl"):
         t = sorted(r["ttft_s"])
         sweep[r["label"]][(r["test"], r["n"])] = (r["aggregate_tok_s"], t[len(t) // 2], t[-1])
@@ -59,6 +61,8 @@ def main(out: Path):
         passk[r["label"]].append(r)
     for r in jsonl(out / "agent.jsonl"):
         agent[r["label"]] = r
+    for r in jsonl(out / "branch.jsonl"):
+        branch[r["label"]] = r
     for label in labels:
         status = (out / f"{label}.done").read_text().strip()
         log = out / f"server.{label}.log"
@@ -74,6 +78,18 @@ def main(out: Path):
                 k = r["k"]
                 print(f"  passk {r['suite']:10s} pass@1 {r['pass@1']:.3f}  pass@{k} {r[f'pass@{k}']:.3f}"
                       f"  {r['correct_per_min']:6.1f} correct/min  ttft p50 {r['ttft_s_p50']} s  errors {r['errors']}")
+        if label in branch:
+            b = branch[label]
+            gen, prompt, cached = (b.get(f"delta_{k}_tokens_total", 0) for k in ("generation", "prompt", "cached"))
+            rows = [r for r in jsonl(out / f"branch_{label}.jsonl") if "error" not in r]
+            solved = [r for r in rows if r.get("reward") == 1.0]
+            states = {r["state_id"] for r in solved}
+            problems = {s.split("/")[0] for s in states}
+            hours = max(b["wall_s"], 1) / 3600
+            print(f"  branch {b['wall_s']} s, {len(rows)} continuations ({sum('error' in r for r in jsonl(out / f'branch_{label}.jsonl'))} errors),"
+                  f" {len(solved)} solved, {len(states)} states / {len(problems)} problems rescued"
+                  f" ({len(problems) / hours:.1f} problems per GPU-hour), {int(gen / hours):,} generated tok/h,"
+                  f" cached {cached / max(prompt, 1):.1%} of {int(prompt):,} prompt tokens")
         if label in agent:
             a = agent[label]
             gen, prompt, cached = (a.get(f"delta_{k}_tokens_total", 0) for k in ("generation", "prompt", "cached"))
