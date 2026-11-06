@@ -164,7 +164,37 @@ def cmd_states(a):
 _LOCK = threading.Lock()
 
 
-def continue_one(state, k, config, out_path):
+def stuck_state(instance, messages, reward, src):
+    """The stuck state of a finished online-graded rollout (its agent_stuck record): the prefix up to the stuck point,
+    with the output tokens the harness counted there (exact, from the server's usage). None if it never got stuck."""
+    st = reward.get("agent_stuck")
+    if not st:
+        return None
+    L = st["prefix_len"]
+    return {"state_id": f"{instance['instance_id']}/{Path(src).name}/stuck{L}", "kind": "stuck", "instance": instance,
+            "prefix": messages[:L], "prefix_output_tokens": st["tokens"], "src": str(src),
+            "src_frac": reward.get("frac"), "src_no_file": reward.get("no_file"), "src_resolved": bool(reward.get("resolved")),
+            "reset_context": False}
+
+
+def save_trajectory(save_dir, state, agent, status, reward, extra, n0):
+    """A continuation in the harness's layout (<dir>/<instance>.traj.json + reward_extra_info.json), so the analysis
+    reads branches and fresh rollouts alike; info records the state it started from."""
+    d = Path(save_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    iid = state["instance"]["instance_id"]
+    outcome = "RewardError" if extra.get("error_category") else ("Pass" if reward == 1.0 else "Fail")
+    data = {"instance_id": iid, "info": {"exit_status": f"{status} - {outcome}", "reward": reward,
+                                         "branch_of": state["src"], "state_id": state["state_id"], "kind": state["kind"],
+                                         "prefix_messages": n0, "prefix_output_tokens": state["prefix_output_tokens"]},
+            "trajs": {"main": {"messages": agent.messages}}}
+    (d / f"{iid}.traj.json").write_text(json.dumps(data))
+    (d / "reward_extra_info.json").write_text(json.dumps(extra, indent=1, default=str))
+
+
+def continue_one(state, k, config, out_path=None, save_dir=None, agent_overrides=None):
+    """Replay `state` in a fresh sandbox and continue it; one record (to out_path when given). save_dir: also save the
+    trajectory there; agent_overrides: agent config keys of this continuation (e.g. its output_token_budget)."""
     from mimoagent.agents.base import NonTerminatingException, TerminatingException
     from mimoagent.agents.factory import make_agent
     from mimoagent.environments.utils import make_dataset_env
@@ -176,6 +206,7 @@ def continue_one(state, k, config, out_path):
         agent_cfg = dict(config["agent"]); agent_type = agent_cfg.pop("type")
         agent_cfg["prefix_output_tokens"] = state["prefix_output_tokens"]
         agent_cfg["stuck_after_tokens"] = 0  # a continuation does not record branch points of its own
+        agent_cfg.update(agent_overrides or {})
         model = get_model(config=copy.deepcopy(config["model"]))
         agent = make_agent(agent_type, model, env.env, **agent_cfg)
         prefix = copy.deepcopy(state["prefix"])
@@ -214,7 +245,10 @@ def continue_one(state, k, config, out_path):
             restore()
         env.attach_rollout(agent=agent)  # agent stats (curve, harness events) go into the reward extras
         reward, _, extra = env.calculate_reward()
+        if save_dir:
+            save_trajectory(save_dir, state, agent, status, reward, extra, n0)
         rec.update(reward=reward, frac=extra.get("frac"), no_file=extra.get("no_file"), exit=status,
+                   infra=bool(extra.get("error_category")),
                    curve=extra.get("agent_curve"), restored_best=extra.get("agent_restored_best"),
                    events=extra.get("agent_harness_events"),
                    replay_fail=replay_fail, out_tokens=agent.model.token_stats.output_tokens if hasattr(agent.model, "token_stats") else None,
@@ -228,8 +262,9 @@ def continue_one(state, k, config, out_path):
             except Exception:
                 pass
     rec["seconds"] = round(time.time() - t0, 1)
-    with _LOCK, open(out_path, "a") as f:
-        f.write(json.dumps(rec) + "\n")
+    if out_path:
+        with _LOCK, open(out_path, "a") as f:
+            f.write(json.dumps(rec) + "\n")
     return rec
 
 
@@ -254,8 +289,7 @@ def cmd_run(a):
             if (i + 1) % 50 == 0:
                 print(f"{i + 1}/{len(jobs)} {dict(ok)}", flush=True)
     print("CPTOOL_BRANCH_DONE", dict(ok), flush=True)
-    if cptool_env._POOL["pool"]:
-        cptool_env._POOL["pool"].close()
+    cptool_env.graders.close_all()
 
 
 def main():

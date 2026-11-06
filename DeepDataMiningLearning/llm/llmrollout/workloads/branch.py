@@ -8,10 +8,9 @@ Runs end on their own (see workloads/agent.py): never kill a running harness.
 """
 from __future__ import annotations
 
-import subprocess
 import time
 
-from .agent import COUNTERS, HARNESS, counters, harness_config, harness_env, start_gate
+from .agent import COUNTERS, HARNESS, counters, grader_config, harness_config, harness_env, remove_judges, start_gate
 from .common import append_jsonl, run_logged
 
 
@@ -34,7 +33,7 @@ def run(spec, url, out):
     if spec.gate.enabled:
         gate, target = start_gate(spec, url, out)
     results = out / f"branch_{spec.label}.jsonl"
-    env = harness_env(spec.root(), target + "/v1", spec.served_name(), spec.label, b.judges)
+    env = harness_env(spec.root(), target + "/v1", spec.served_name(), spec.label, grader_config(spec))
     states = states_from_agent(spec, out, env) if b.from_agent else b.states
     cmd = ["uv", "run", "--no-sync", "python", HARNESS / "branch.py", "run", "--states", states,
            "--out", results, "-m", str(b.m), "-w", str(b.workers),
@@ -45,10 +44,7 @@ def run(spec, url, out):
     finally:
         if gate is not None:
             gate.terminate()
-        ids = subprocess.run(["docker", "ps", "-aq", "--filter", f"label=agentrl.judge={env['AGENTRL_JUDGE_LABEL']}"],
-                             capture_output=True, text=True).stdout.split()
-        if ids:
-            subprocess.run(["docker", "rm", "-f", *ids], capture_output=True)
+        remove_judges(env)
     wall, after = round(time.time() - t0), counters(url)
     append_jsonl(out / "branch.jsonl", {"label": spec.label, "wall_s": wall, "rc": rc, "states": str(states), "m": b.m,
                                         "workers": b.workers, "gate": spec.gate.enabled,

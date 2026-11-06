@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Unit check of the cptool environment's scoring contract (lib/cp/cptool_env.py) before any measurement.
 
-Uses P1 rollouts as known answers: their round-1 code was graded by stdio_grade in per-test mode, so writing the same
+Uses P1 rollouts as known answers: their round-1 code was graded by graders/cp_stdio.py in per-test mode, so writing the same
 code to /work/solution.py inside a fresh cptool sandbox must reproduce the recorded result exactly.
   1. full-credit P1 programs -> reward 1, same tests passed
   2. failing P1 programs -> reward 0, same fraction passed
@@ -17,7 +17,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import cptool_env  # noqa: E402
-import stdio_grade  # noqa: E402
+from cptool_env import cp_stdio  # noqa: E402
 
 cptool_env.register()
 from mimoagent.environments.utils import make_dataset_env  # noqa: E402
@@ -33,7 +33,7 @@ def pick(path, n):
         r = json.loads(l)
         x = r["rounds"][0]
         g = x.get("grade") or {}
-        code = stdio_grade.extract_code(x.get("response", ""))
+        code = cp_stdio.extract_code(x.get("response", ""))
         if not code or g.get("passed") is None:
             continue
         (full if g.get("full") else part).append((r["set"], r["id"], code, g))
@@ -96,8 +96,7 @@ def main():
     for f in fails:
         print("  FAIL", f)
     print("CPTOOL_CHECK_PASS" if not fails else "CPTOOL_CHECK_FAIL")
-    if cptool_env._POOL["pool"]:
-        cptool_env._POOL["pool"].close()
+    cptool_env.graders.close_all()
     sys.exit(0 if not fails else 1)
 
 

@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""stdin/stdout and call-based grader for the problem sets of lib/cp/prep_stdio.py (nemo_*, lcb), host side.
+"""Graders cp_stdio and cp_remote: stdin/stdout and call-based Python problems (harness/prep_stdio.py sets: nemo_*, lcb).
 
-Python submissions are graded by lib/cp/lcb_runner.py inside long-lived agentrl/py-judge:0 containers
-(configs/cp/Dockerfile.py; --network none, cpu/mem/pid caps), which calls LiveCodeBench's testing_util.run_test
+Python submissions are graded by lcb_runner.py inside long-lived agentrl/py-judge:0 containers
+(harness/docker/Dockerfile.py-judge; --network none, cpu/mem/pid caps), which calls LiveCodeBench's testing_util.run_test
 exactly as NeMo Gym's code_gen server does (unit_test_timeout_secs 10). Two modes:
   official   stop at the first failing test; reward = 1 iff all tests pass (NeMo Gym / LCB semantics)
   per_test   every test gets a verdict; partial credit = fraction of tests passed
 Code extraction follows LCB's OpenAIChat style (NeMo Gym extract_code): the block between the last two ``` lines.
 
-  python stdio_grade.py validate [--set nemo_val] [--workers 16]   # vs NeMo Gym's reward for gpt-4.1 responses
-  python stdio_grade.py grade --set lcb --id abc301_a --code sol.py [--mode per_test]
+A row names its problem with cp_set and cp_id (and func_name for call-based problems); the tests are read from
+$AGENTRL_ROOT/data/cp/stdio/<set>/tests/<id>.json.gz. cp_remote sends the same job to judge_server.py over HTTP
+(RL training, where every rollout's environment is its own process).
+
+  python cp_stdio.py validate [--set nemo_val] [--workers 16]   # vs NeMo Gym's reward for gpt-4.1 responses
+  python cp_stdio.py grade --set lcb --id abc301_a --code sol.py [--mode per_test]
 """
 import argparse, gzip, json, os, sys, threading, time, uuid
 from collections import Counter
@@ -17,10 +21,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ioi_grade import A, Pool, dexec  # noqa: E402
+from judge_pool import A, Pool, dexec  # noqa: E402
 
 STDIO = A / "data/cp/stdio"
-CODE_DIR = Path(__file__).resolve().parent            # lib/cp, mounted read-only at /cp
+CODE_DIR = Path(__file__).resolve().parent            # graders/, mounted read-only at /cp (lcb_runner.py)
 IMAGE = os.environ.get("PY_JUDGE_IMAGE", "agentrl/py-judge:0")
 TIMEOUT = 10                                          # NeMo Gym code_gen unit_test_timeout_secs
 
@@ -39,8 +43,7 @@ def load_tests(set_, pid):
 
 
 def make_pool(n, cpus=1, memory="6g"):
-    return Pool(n, A / "runs/cp/judge_scratch", cpus=cpus, memory=memory, image=IMAGE,
-                mounts=[f"{CODE_DIR}:/cp:ro"])
+    return Pool(n, A / "runs/cp/judge_scratch", IMAGE, cpus=cpus, memory=memory, mounts=[f"{CODE_DIR}:/cp:ro"])
 
 
 def grade(pool, code, inputs, outputs, fn_name=None, mode="official", timeout=TIMEOUT, budget=90):
@@ -65,6 +68,75 @@ def grade(pool, code, inputs, outputs, fn_name=None, mode="official", timeout=TI
     passed = sum(1 for x in res if x is True)
     return {"results": res, "passed": passed, "total": n, "reward": float(len(res) == n and passed == n),
             "frac": passed / n if n else 0.0, "meta": r.get("meta", {})}
+
+
+def _result(g, grader):
+    """stdio grade() dict -> the Grade dict of graders/__init__.py."""
+    infra = str(g["meta"].get("error") or "") if str(g["meta"].get("error", "")).startswith("runner failed") else ""
+    full = g["reward"] == 1.0 and not infra
+    return {"reward": float(full), "resolved": full, "frac": 0.0 if infra else g["frac"], "passed": g["passed"],
+            "total": g["total"], "detail": infra[:2000] or f"passed {g['passed']}/{g['total']} hidden tests",
+            "infra": infra[:300], "grader": grader}
+
+
+class StdioGrader:
+    """Hidden tests in a local pool of judge containers (one pool per process, made at the first grade)."""
+    answer_file = "/work/solution.py"
+
+    def __init__(self, name="cp_stdio", judges=8, mode="per_test", budget_s=90, **_):
+        self.name, self.judges, self.mode, self.budget = name, int(judges), mode, float(budget_s)
+        self._pool, self._lock = None, threading.Lock()
+
+    def pool(self):
+        # rollouts grade from many threads; without the lock every thread that graded first built its own pool
+        # (2026-10-10: 28 worker threads -> 448 judge containers on one GPU's run)
+        with self._lock:
+            if self._pool is None:
+                self._pool = make_pool(self.judges)
+            return self._pool
+
+    def grade(self, instance, answer):
+        t = load_tests(instance["cp_set"], instance["cp_id"])
+        g = grade(self.pool(), answer.decode("utf-8", "replace"), t["inputs"], t["outputs"], instance.get("func_name"),
+                  mode=self.mode, budget=self.budget)
+        return _result(g, self.name)
+
+    def close(self):
+        if self._pool is not None:
+            self._pool.close()
+            self._pool = None
+
+
+class RemoteGrader:
+    """The same grading through judge_server.py /grade (url), retried; a service fault is an infra result."""
+    answer_file = "/work/solution.py"
+
+    def __init__(self, name="cp_remote", url="", mode="per_test", budget_s=90, tries=3, **_):
+        if not url:
+            raise ValueError("grader cp_remote needs url (judge_server.py)")
+        self.name, self.url, self.mode, self.budget, self.tries = name, url.rstrip("/"), mode, float(budget_s), tries
+
+    def grade(self, instance, answer):
+        import urllib.request
+        item = {"set": instance["cp_set"], "id": instance["cp_id"], "code": answer.decode("utf-8", "replace")}
+        body = json.dumps({"items": [item], "mode": self.mode, "budget": self.budget}).encode()
+        err = None
+        for k in range(self.tries):
+            try:
+                req = urllib.request.Request(self.url + "/grade", data=body, headers={"Content-Type": "application/json"})
+                r = json.loads(urllib.request.urlopen(req, timeout=900).read())["results"][0]
+                if str(r.get("error") or "").startswith("judge:"):
+                    raise RuntimeError(r["error"])
+                return _result({"passed": r["passed"], "total": r["total"], "frac": r["frac"],
+                                "reward": 1.0 if r["full"] else 0.0, "meta": {"error": r.get("error")}}, self.name)
+            except Exception as e:  # noqa: BLE001 - retried, then reported as an infra fault (masked, not a false 0)
+                err = e
+                time.sleep(5 * (k + 1))
+        return _result({"passed": 0, "total": 0, "frac": 0.0, "reward": 0.0,
+                        "meta": {"error": f"runner failed: judge service {err!r}"}}, self.name)
+
+    def close(self):
+        pass
 
 
 def validate(a):

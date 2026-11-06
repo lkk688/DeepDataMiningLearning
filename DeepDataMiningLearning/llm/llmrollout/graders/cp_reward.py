@@ -1,6 +1,6 @@
-"""verl reward function for P2 (P2_PREREG.md §2): single-round competitive coding graded by lib/cp/judge_server.py.
+"""verl reward function for P2 (P2_PREREG.md §2): single-round competitive coding graded by judge_server.py.
 
-Used as reward.custom_reward_function (path=/code/lib/cp/cp_reward.py, name=compute_score) with the v1 trainer's
+Used as reward.custom_reward_function (path=<llmrollout>/graders/cp_reward.py, name=compute_score) with the v1 trainer's
 reward loop (verl/experimental/reward_loop, manager "naive"): it calls compute_score once per rollout, many rollouts
 concurrently (run_in_executor), so each call is one request to the judge service and the parallelism comes from the
 loop. compute_score_batch grades a list at once (offline checks).
@@ -37,7 +37,7 @@ import time
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from stdio_grade import extract_code  # noqa: E402  (pure function; no docker needed in the trainer)
+from cp_stdio import extract_code  # noqa: E402  (pure function; no docker needed in the trainer)
 
 INVALID = -999.0
 REWARD_TYPE = os.environ.get("REWARD_TYPE", "binary")

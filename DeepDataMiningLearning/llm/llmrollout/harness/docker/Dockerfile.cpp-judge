@@ -1,8 +1,8 @@
 # agentrl/cpp-judge:0 - compile and run contest submissions (IOI grader bundles, stdin/stdout problems).
-# Ubuntu 22.04, g++ 11.4. Chosen by validation against open-r1's reference results (ioi_grade.py validate):
+# Ubuntu 22.04, g++ 11.4. Chosen by validation against open-r1's reference results (graders/cp_ioi.py validate):
 # official solutions compiled as written agree only with g++ 11 - with g++ 12/13 (Ubuntu 24.04) 2023 coreputer no
 # longer compiles (<random> stopped pulling in <ctime>); adding bits/stdc++.h breaks 2020 plants / 2023 overtaking.
-# Runs with --network none; ioi_grade.py drives compile/run inside long-lived containers.
+# Runs with --network none; graders/cp_ioi.py drives compile/run inside long-lived containers.
 FROM ubuntu:22.04
 RUN sed -i 's|http://archive.ubuntu.com|http://mirrors.aliyun.com|g; s|http://security.ubuntu.com|http://mirrors.aliyun.com|g' /etc/apt/sources.list \
  && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends g++ python3 time procps \

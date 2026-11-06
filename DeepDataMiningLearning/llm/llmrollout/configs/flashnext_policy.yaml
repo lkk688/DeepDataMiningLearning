@@ -1,0 +1,40 @@
+# Rollout policies at equal output tokens per problem: what to do when a rollout gets stuck half-correct?
+# Flash-Next on one H200, the 78 medium problems of configs/flashnext_branch_vs_rerun.yaml. Every problem gets 131,072
+# output tokens; its attempts run one after another until one passes every hidden test (online grading, stop on pass),
+# so P(solved within T) is exact for every T up to the budget. The variants differ only in `policy.name`
+# (harness/policies.py):
+#   rerun             fresh rollouts; a stuck rollout goes on to its end (= one probe branch, then restart)
+#   restart_at_stuck  a rollout ends at its stuck point and the budget goes to a new rollout
+#   branch_at_stuck   as rerun, plus `branches` more continuations from a failed rollout's stuck state
+# The offline simulation from the branch-method screen (analysis/stuck_policy.py, 24 stuck states) predicted
+# rerun > restart_at_stuck at 32K after the stuck point (+0.19) and branch_at_stuck ~ rerun.
+#   python -m llmrollout -c llmrollout/configs/flashnext_policy.yaml --site llmrollout/configs/sites/h200_shared.yaml \
+#       server.gpu=6 solve.rows=$PWD/medium78.jsonl
+#   smoke test: name=flashnext_policy_smoke solve.limit=3 solve.workers=3 policy.problem_budget=40000 ...
+# REPORT.md in the output folder is written after every variant.
+defaults: [base.yaml]
+name: flashnext_policy
+workloads: [solve]
+server:
+  mtp: 0
+  context_len: 131072                              # with fit_context no rollout ends on a context-length rejection
+  max_running: 64
+  mem_fraction: 0.92
+  schedule_policy: lpm
+patch: {branch_slots: true, episode_ttl_s: 30}
+grader: {name: cp_stdio, judges: 16, mode: per_test}   # online grading: one grade per changed answer file
+solve:
+  workers: 32                                      # problems at a time (each runs its attempts in sequence)
+  harness_config: harness/configs/cptool-online.yaml
+  traj_dir: ""                                     # every attempt's trajectory; "" = <out>/traj_<label>
+  report_budgets: [16384, 32768, 65536, 98304, 131072]
+policy:
+  problem_budget: 131072
+  attempt_budget: 65536
+  stuck_after_tokens: 24576
+  stuck_lo: 0.5
+  stuck_turns: 3
+variants:
+  - {label: rerun, policy: {name: rerun}}
+  - {label: restart_at_stuck, policy: {name: restart_at_stuck}}
+  - {label: branch_at_stuck, policy: {name: branch_at_stuck, branches: 1}}

@@ -10,6 +10,8 @@
           the harness still grades their last solution.
   branch  branch.jsonl + branch_<label>.jsonl: continuations, solved, states and problems rescued (any branch passes),
           rescued problems per GPU-hour, generated tokens per hour, cached share of prompt tokens.
+  solve   solve.jsonl + problems_<label>.jsonl: problems solved under the variant's policy, output tokens spent,
+          generated tokens per hour, cached share (report.py has P(solved within T) and the paired differences).
 
     python -m llmrollout.summarize <out_dir>
 """
@@ -53,7 +55,7 @@ def jsonl(path: Path):
 
 def main(out: Path):
     labels = [p.name[:-5] for p in sorted(out.glob("*.done"))]
-    sweep, passk, agent, branch = defaultdict(dict), defaultdict(list), {}, {}
+    sweep, passk, agent, branch, solve = defaultdict(dict), defaultdict(list), {}, {}, {}
     for r in jsonl(out / "rollouts.jsonl"):
         t = sorted(r["ttft_s"])
         sweep[r["label"]][(r["test"], r["n"])] = (r["aggregate_tok_s"], t[len(t) // 2], t[-1])
@@ -63,6 +65,8 @@ def main(out: Path):
         agent[r["label"]] = r
     for r in jsonl(out / "branch.jsonl"):
         branch[r["label"]] = r
+    for r in jsonl(out / "solve.jsonl"):
+        solve[r["label"]] = r
     for label in labels:
         status = (out / f"{label}.done").read_text().strip()
         log = out / f"server.{label}.log"
@@ -90,6 +94,14 @@ def main(out: Path):
                   f" {len(solved)} solved, {len(states)} states / {len(problems)} problems rescued"
                   f" ({len(problems) / hours:.1f} problems per GPU-hour), {int(gen / hours):,} generated tok/h,"
                   f" cached {cached / max(prompt, 1):.1%} of {int(prompt):,} prompt tokens")
+        if label in solve:
+            v = solve[label]
+            gen, prompt, cached = (v.get(f"delta_{k}_tokens_total", 0) for k in ("generation", "prompt", "cached"))
+            probs = jsonl(out / f"problems_{label}.jsonl")
+            spent = sum(r["spent"] for r in probs)
+            print(f"  solve {v['wall_s']} s, policy {v['policy']['name']}, {sum(r['solved'] for r in probs)}/{len(probs)}"
+                  f" problems solved, {spent:,} output tokens ({spent / max(len(probs), 1):,.0f}/problem),"
+                  f" {int(gen / max(v['wall_s'], 1) * 3600):,} generated tok/h, cached {cached / max(prompt, 1):.1%}")
         if label in agent:
             a = agent[label]
             gen, prompt, cached = (a.get(f"delta_{k}_tokens_total", 0) for k in ("generation", "prompt", "cached"))

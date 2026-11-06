@@ -22,7 +22,7 @@ patch: {branch_slots: true, episode_ttl_s: 30}
 branch:
   m: 2
   workers: 32
-  judges: 16
   harness_config: harness/configs/cptool-online.yaml
+grader: {judges: 16}
 variants:
   - {label: methods}

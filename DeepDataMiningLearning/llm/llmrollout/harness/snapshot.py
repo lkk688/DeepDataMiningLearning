@@ -50,7 +50,7 @@ def grade(instance, code: bytes) -> dict:
     with _LOCK:
         if key in _GRADES:
             return _GRADES[key]
-    reward, _, extra = cptool_env.grade_solution(instance["cp_set"], instance["cp_id"], code, instance.get("func_name"))
+    reward, _, extra = cptool_env.grade_answer(instance, code)
     g = {"frac": extra.get("frac", 0.0), "passed": extra.get("passed", 0), "total": extra.get("total", 0),
          "no_file": extra.get("no_file", not code.strip()), "sha1": key[1][:12], "resolved": reward == 1.0}
     with _LOCK:
@@ -130,8 +130,7 @@ def main():
             if n % 20 == 0:
                 print(f"{n}/{len(jobs)} ({'error' if 'error' in rec else len(rec['steps'])} last)", flush=True)
     print("SNAPSHOT_DONE", flush=True)
-    if cptool_env._POOL["pool"]:
-        cptool_env._POOL["pool"].close()
+    cptool_env.graders.close_all()
 
 
 if __name__ == "__main__":

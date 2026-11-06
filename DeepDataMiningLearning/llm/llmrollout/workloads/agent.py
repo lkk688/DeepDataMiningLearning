@@ -13,6 +13,7 @@ Standalone, against a server that is already up:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -41,14 +42,28 @@ def counters(url: str) -> dict:
     return out
 
 
-def harness_env(root: Path, base_url: str, model: str, label: str, judges: int) -> dict:
+def harness_env(root: Path, base_url: str, model: str, label: str, grader: dict) -> dict:
     """Environment of one harness run: the model endpoint (read by harness/configs/*.yaml), uv on PATH, the data root
-    the graders read tests from, and the label of this run's judge containers."""
+    the graders read tests from, the grader (graders/: $LLMROLLOUT_GRADER) and the label of its judge containers."""
     return {**os.environ, "OPENAI_BASE_URL": base_url, "OPENAI_API_KEY": "none", "MIMOAGENT_MODEL_NAME": model,
             "AGENTRL_ROOT": str(root), "PATH": f"{root / 'tools/bin'}:{os.environ.get('PATH', '')}",
             "UV_CACHE_DIR": os.environ.get("UV_CACHE_DIR", str(root / "tools/uv-cache")),
             "UV_PYTHON_INSTALL_DIR": os.environ.get("UV_PYTHON_INSTALL_DIR", str(root / "tools/uv-python")),
-            "AGENTRL_JUDGE_LABEL": f"llmrollout-{label}", "CPTOOL_JUDGES": str(judges)}
+            "AGENTRL_JUDGE_LABEL": f"llmrollout-{label}", "LLMROLLOUT_GRADER": json.dumps(grader),
+            "CPTOOL_JUDGES": str(grader.get("judges", 8))}
+
+
+def grader_config(spec) -> dict:
+    from dataclasses import asdict
+    return asdict(spec.grader)
+
+
+def remove_judges(env: dict) -> None:
+    """Remove this run's judge containers (by its label) once the harness has returned."""
+    ids = subprocess.run(["docker", "ps", "-aq", "--filter", f"label=agentrl.judge={env['AGENTRL_JUDGE_LABEL']}"],
+                         capture_output=True, text=True).stdout.split()
+    if ids:
+        subprocess.run(["docker", "rm", "-f", *ids], capture_output=True)
 
 
 def harness_config(path: str) -> Path:
@@ -64,10 +79,7 @@ def run_harness(mimoagent: Path, env: dict, rows: str, out_dir: Path, log: Path,
     try:
         return run_logged(cmd, log, cwd=mimoagent, env=env)
     finally:
-        ids = subprocess.run(["docker", "ps", "-aq", "--filter", f"label=agentrl.judge={env['AGENTRL_JUDGE_LABEL']}"],
-                             capture_output=True, text=True).stdout.split()
-        if ids:
-            subprocess.run(["docker", "rm", "-f", *ids], capture_output=True)
+        remove_judges(env)
 
 
 def start_gate(spec, url: str, out: Path):
@@ -96,7 +108,7 @@ def run(spec, url, out):
         gate, target = start_gate(spec, url, out)
     before, t0 = counters(url), time.time()
     run_dir = out / f"agent_{spec.label}"
-    env = harness_env(spec.root(), target + "/v1", spec.served_name(), spec.label, a.judges)
+    env = harness_env(spec.root(), target + "/v1", spec.served_name(), spec.label, grader_config(spec))
     try:
         rc = run_harness(spec.mimoagent(), env, a.rows, run_dir, out / f"agent.{spec.label}.log", a.k, a.workers,
                          a.harness_config)
@@ -121,11 +133,12 @@ def main():
     ap.add_argument("--rows", required=True); ap.add_argument("--out", required=True)
     ap.add_argument("--workers", type=int, default=16); ap.add_argument("--k", type=int, default=1)
     ap.add_argument("--judges", type=int, default=8); ap.add_argument("--config", default="")
+    ap.add_argument("--grader", default="cp_stdio", help="graders/ name (cp_stdio | cp_remote | cp_ioi)")
     ap.add_argument("--agentrl-root", default="/data0/Developer/agentrl"); ap.add_argument("--mimoagent", default="")
     x = ap.parse_args()
     root, out = Path(x.agentrl_root), Path(x.out).resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
-    env = harness_env(root, x.url.rstrip("/") + "/v1", x.model, out.name, x.judges)
+    env = harness_env(root, x.url.rstrip("/") + "/v1", x.model, out.name, {"name": x.grader, "judges": x.judges})
     rc = run_harness(Path(x.mimoagent or root / "repos/mimoagent"), env, x.rows, out, out.with_suffix(".log"),
                      x.k, x.workers, x.config)
     print(f"harness rc={rc}: {out}")

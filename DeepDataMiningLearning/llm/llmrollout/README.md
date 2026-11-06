@@ -39,13 +39,16 @@ memory split between KV and slots that suits branches (many slots) is wrong for 
 | `yamlcfg.py` | The YAML machinery (`defaults:` inheritance, `key.sub=value` overrides, unknown key = error), copied from nanolm so the package stands alone. |
 | `configs/` | `base.yaml` plus one YAML per experiment, each a list of `variants` to compare. |
 | `configs/sites/` | What depends on the machine: paths, the vLLM image, docker options, start-up hooks. `h200_shared.yaml` (a shared 8x H200 server), `jetson_thor.yaml` (a Jetson AGX Thor). |
-| `run.py` | The entry point (`python -m llmrollout`): for each variant, start the server, run the workloads, stop. |
+| `run.py` | The entry point (`python -m llmrollout`): for each variant, start the server, run the workloads, stop; then write `REPORT.md`. |
 | `servers/` | `sglang.py` (TP=1 from its venv, patch flags in its environment) and `vllm.py` (docker). |
-| `workloads/` | `sweep.py` (independent prompts and branches of one context), `passk.py` (verified pass@k), `agent.py` (multi-turn harness). |
+| `workloads/` | `sweep.py` (independent prompts and branches of one context), `passk.py` (verified pass@k), `agent.py` (multi-turn harness), `branch.py` (continuations from failure states), `solve.py` (every problem within a token budget under a rollout policy). |
 | `gate.py` | Episode admission gate: an HTTP proxy that bounds live agent episodes, AIMD on the prefix-cache hit rate. |
-| `summarize.py` | One table per output folder: server capacity, sweep, pass@k, agent runs. |
+| `summarize.py` | One table per output folder: server capacity, sweep, pass@k, agent, branch and solve runs. |
+| `report.py` | `REPORT.md` of an output folder, written by every run: dates, git commit, host, command, the config and what differs between variants, the results (for `solve`: P(solved within T) per policy and paired differences with bootstrap intervals). |
 | `sglang_patch/apply.py` | SGLang 0.5.23 patch, off unless its flags are set: branch slot accounting and episode KV retention. |
-| `harness/` | The agent harness: mimoagent with the cptool task, tools in a Docker sandbox, hidden-test grading. See `harness/README.md`. |
+| `harness/` | The agent harness: mimoagent with the cptool task, tools in a Docker sandbox; `policies.py` + `solve.py` (rollout policies), `branch.py` (continuations from saved states). See `harness/README.md`. |
+| `graders/` | Answer scoring outside the sandbox, chosen by config (`grader.name`, or a row's `grader`): `cp_stdio` (LiveCodeBench testing_util in judge containers), `cp_remote` (the same over HTTP, `judge_server.py`), `cp_ioi` (C++ IOI subtasks). See `graders/__init__.py`. |
+| `analysis/` | Offline analysis of finished runs: branching vs re-runs, branch methods, policy simulation, the success estimator. See `analysis/README.md`. |
 | `tools/` | `install_sglang.sh`, `sync.sh`, `pick_rows.py`, and the `prefill_probe.py` / `seed_probe.py` probes. |
 
 The OpenAI-API clients (`rollout_client.py`, `prefill_client.py`, `passk_eval.py`, `memory_balloon.py`) live in
@@ -89,7 +92,11 @@ Main sections:
 - **`server`**: engine, GPU, port, MTP, concurrency, memory split, extra flags, `pre_start` hooks, `docker` options
   (GPU by UUID or `all`, runtime, host network, mounts).
 - **`patch`**: flags for `sglang_patch`.
-- **`sweep`**, **`passk`**, **`agent`**: the workloads.
+- **`sweep`**, **`passk`**, **`agent`**, **`branch`**, **`solve`**: the workloads.
+- **`grader`**: how answers are scored (`cp_stdio` | `cp_remote` | `cp_ioi`), passed to the harness.
+- **`policy`**: the rollout policy of the `solve` workload (`rerun` | `restart_at_stuck` | `branch_at_stuck`) and its
+  token budgets. Comparing policies is a list of variants that differ only in `policy.name`
+  (`configs/flashnext_policy.yaml`).
 - **`gate`**: the episode gate.
 
 `python -m llmrollout --list` shows the presets and workloads.
@@ -125,6 +132,9 @@ python -m llmrollout.summarize /data0/Developer/agentrl/runs/perf/flashnext_agen
 - `meta.<label>.json`: git commit, host, command;
 - `server.<label>.log`;
 - the workload logs, plus `rollouts.jsonl`, `passk.jsonl`, `agent.jsonl` and the trajectories in `agent_<label>/`;
+- for `solve`: `attempts_<label>.jsonl`, `problems_<label>.jsonl`, and every attempt's trajectory in
+  `solve.traj_dir` (default `traj_<label>/<instance>/a<NN>_<kind>/`);
+- `REPORT.md`, rewritten after every variant;
 - `<label>.done` (the status);
 - `queue.log`, shared by all variants: what ran when.
 
@@ -136,6 +146,10 @@ python -m llmrollout.summarize /data0/Developer/agentrl/runs/perf/flashnext_agen
 - **A workload.** Add a module with `run(spec, url, out) -> dict` in `workloads/`, register it in
   `workloads/__init__.py`, and add a section to `Spec` if it has settings.
 - **An agent task.** Add a `DatasetEnvironment` subclass, as in `harness/README.md`.
+- **A grader.** Add a module to `graders/` with a class that has `answer_file`, `grade(instance, answer)` and
+  `close()`, and a line in `graders.REGISTRY`; select it with `grader.name` (or a row's `grader` field).
+- **A rollout policy.** Add its name to `harness/policies.py` `POLICIES` and its rule to `next_attempt` (pure logic,
+  tested by `python harness/policies.py`); new knobs go in both `Policy` and `config.PolicySpec` (checked equal).
 - **An engine change.** Add an edit to `sglang_patch/apply.py`, behind a new environment flag. Each edit replaces an
   exact anchor; a missing anchor leaves SGLang untouched. Add a `PatchSpec` field mapped to the flag in
   `servers/sglang.py`. Check it with `apply.py --root <copy>` before touching the live venv.

@@ -27,10 +27,12 @@ answer can be checked by a program (see [Adding a task](#adding-a-task)).
 | mimoagent | external, `install_harness.sh` | Xiaomi's agent framework (MIT; derived from mini-swe-agent). Supplies the batch runner, the agent loop, the tools, OpenAI-compatible model clients and a Docker environment. Pinned to commit `467f0a19`. |
 | entry point | `harness/cli.py` | mimoagent's CLI with the cptool task and the budget agent registered. |
 | task | `harness/cptool_env.py` | `CPToolEnvironment` (sets up the sandbox, collects the answer, grades it); `budget-mimocode` agent; `KillOnTimeoutDockerEnvironment`; `prep` to turn problems into dataset rows. |
-| graders | `harness/stdio_grade.py`, `lcb_runner.py`, `lcb_testing_util.py` | Hidden-test grading in judge containers with LiveCodeBench's `testing_util` (vendored unchanged from NeMo Gym), per-test verdicts, a time budget per submission. |
-| container pool | `harness/ioi_grade.py` | Long-lived judge containers (`Pool`, `dexec`), labelled per run; also the IOI grader. |
-| judge service | `harness/judge_server.py` | The graders behind HTTP `/grade`, for RL training where each rollout runs in its own process. |
-| reward for verl | `harness/cp_reward.py` | verl `compute_score` that calls the judge service (single-turn RL; binary or partial credit). |
+| graders | `../graders/`: `cp_stdio.py`, `lcb_runner.py`, `lcb_testing_util.py` | Hidden-test grading in judge containers with LiveCodeBench's `testing_util` (vendored unchanged from NeMo Gym), per-test verdicts, a time budget per submission. The grader is configuration (`grader:` in the experiment, `$LLMROLLOUT_GRADER` here, or a row's `grader`). |
+| container pool | `../graders/judge_pool.py` | Long-lived judge containers (`Pool`, `dexec`), labelled per run. `cp_ioi.py` is the IOI grader. |
+| judge service | `../graders/judge_server.py` | The graders behind HTTP `/grade`, for RL training where each rollout runs in its own process (grader `cp_remote`). |
+| reward for verl | `../graders/cp_reward.py` | verl `compute_score` that calls the judge service (single-turn RL; binary or partial credit). |
+| rollout policies | `harness/policies.py`, `harness/solve.py` | How a problem's token budget is spent across attempts (fresh rollouts, branches from a stuck state); `solve.py` runs a dataset under one policy and saves every attempt's trajectory. |
+| branches | `harness/branch.py` | Continuations from saved states of earlier rollouts (failure states, stuck points), replayed in a fresh sandbox. |
 | harness configs | `harness/configs/cptool-api.yaml`, `cptool-verl.yaml` | Agent limits, tools, sandbox limits, model endpoint: for an API server and for verl training. |
 | images | `harness/docker/Dockerfile.py-judge`, `Dockerfile.cpp-judge` | `agentrl/py-judge:0`: Python 3.12 + g++ + numpy, the sandbox and the Python judge. `agentrl/cpp-judge:0`: g++ 11 for C++ (IOI) grading. |
 | data prep | `harness/prep_stdio.py` | Downloads and normalizes problem sets (NeMo competitive coding, LiveCodeBench, LCB-Pro) into one layout. |
@@ -63,10 +65,10 @@ answer can be checked by a program (see [Adding a task](#adding-a-task)).
    - **a model error** (`ModelQueryError`), typically the context reaching the server's limit. The last solution is
      still graded.
 5. **Grading.** `_capture_model_diff` copies `/work/solution.py` out (base64 through `docker exec`).
-   `grade_solution` then runs it on every hidden test in a judge container: `stdio_grade.grade` → `lcb_runner.py` →
+   `grade_answer` then has the run's grader score it on every hidden test in a judge container: `cp_stdio.grade` → `lcb_runner.py` →
    LiveCodeBench `run_test`, one forked child per test, 10 s per test, 90 s per submission. Reward is 1 only if
    the file exists and passes every test. `frac`, `passed` and `total` are recorded as partial-credit diagnostics.
-   With `CPTOOL_JUDGE_URL` set, grading goes to `judge_server.py` instead of a local pool.
+   With grader `cp_remote` (or `CPTOOL_JUDGE_URL` set), grading goes to `judge_server.py` instead of a local pool.
 6. **Output.** `OUT/<instance>/` holds:
    - `<instance>.traj.json`: messages with reasoning, tool calls and outputs, plus `info.reward`, `info.test_output`,
      model stats and tool-call counts;
@@ -159,6 +161,6 @@ against known answers (as `cptool_check.py` does) before measuring anything with
 ## For RL training
 
 `configs/cptool-verl.yaml` runs the same agent inside verl's agent loop: the rollout model replaces the HTTP client,
-and each rollout's environment runs in its own process. Grading then goes over HTTP to `judge_server.py`
+and each rollout's environment runs in its own process. Grading then goes over HTTP to `../graders/judge_server.py`
 (`CPTOOL_JUDGE_URL`), so judge containers are shared instead of started per process. `cp_reward.py` is the verl
 reward function for single-turn training against the same service.

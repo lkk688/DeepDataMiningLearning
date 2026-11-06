@@ -4,6 +4,8 @@ run against it, and the variants to compare.
     engine    : sglang | vllm
     workloads : sweep (independent prompts and branches of one shared context) | passk | agent (multi-turn harness)
                 | branch (m continuations of each failure state of earlier agent episodes)
+                | solve (every problem solved within a token budget under a rollout `policy`)
+    grader    : how an answer is scored (graders/: cp_stdio | cp_remote | cp_ioi), for every harness workload
 
 An experiment file lists `variants`, each a label plus the keys it changes; every variant is resolved, validated and
 run on its own server, one after another on one GPU. A *site* file (configs/sites/) holds what depends on the machine:
@@ -14,13 +16,15 @@ Merge order: experiment file (with its defaults) -> site file -> the variant's k
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import importlib.util
+import sys
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 from .yamlcfg import deep_merge, from_dict, load_yaml_with_defaults, parse_overrides, save_config, to_dict  # noqa: F401
 
 ENGINES = ("sglang", "vllm")
-WORKLOADS = ("sweep", "passk", "agent", "branch")
+WORKLOADS = ("sweep", "passk", "agent", "branch", "solve")
 PKG = Path(__file__).resolve().parent
 
 # model presets: default checkpoint folder (under paths.models), served name, and the server flags the model needs
@@ -158,7 +162,6 @@ class AgentSpec:
     workers: int = 32                                 # episodes at a time: size it to the KV pool, not to the CPUs
     k: int = 1                                        # episodes per row
     harness_config: str = ""                          # "" = harness/configs/cptool-api.yaml
-    judges: int = 8                                   # judge containers for this run (CPTOOL_JUDGES)
     teacher_dir: str = ""                             # also copy the trajectories to <teacher_dir>/<teacher_prefix><label>
     teacher_prefix: str = ""
     teacher_readme: str = ""                          # a README.md copied next to them
@@ -179,7 +182,43 @@ class BranchSpec:
     m: int = 4                                        # branches per state
     workers: int = 32                                 # continuations at a time (the m branches of a state run together)
     harness_config: str = ""                          # "" = harness/configs/cptool-api.yaml
-    judges: int = 8
+
+
+@dataclass
+class GraderSpec:
+    # graders/: scores an answer outside the sandbox, for the agent, branch and solve workloads (the harness reads it
+    # from $LLMROLLOUT_GRADER). A dataset row may name its own grader ("grader": "cp_ioi").
+    name: str = "cp_stdio"                            # cp_stdio | cp_remote | cp_ioi (graders/__init__.py REGISTRY)
+    judges: int = 8                                   # judge containers of this run (cp_stdio, cp_ioi)
+    mode: str = "per_test"                            # cp_stdio: per_test (fraction passed) | official (stop at 1st fail)
+    budget_s: float = 90                              # cp_stdio: seconds per submission, then the rest count as TLE
+    url: str = ""                                     # cp_remote: judge_server.py
+
+
+@dataclass
+class PolicySpec:
+    # harness/policies.py, for workload solve: how a problem's token budget is spent across attempts
+    name: str = "rerun"                               # rerun | restart_at_stuck | branch_at_stuck
+    problem_budget: int = 131072                      # output tokens per problem, all attempts together
+    attempt_budget: int = 65536                       # output tokens per rollout (a branch: prefix + continuation)
+    min_attempt: int = 4096                           # no new attempt with less budget left
+    max_attempts: int = 16
+    branches: int = 1                                 # branch_at_stuck: continuations from a failed rollout's stuck state
+    stuck_after_tokens: int = 24576                   # a stuck point: past this many output tokens, ...
+    stuck_lo: float = 0.5                             # ... the best version passes a fraction in [stuck_lo, 1) ...
+    stuck_turns: int = 3                              # ... and has not improved for this many turns
+
+
+@dataclass
+class SolveSpec:
+    # harness/solve.py: every problem of `rows` gets policy.problem_budget output tokens; its attempts run one after
+    # another (fresh rollouts or branches, as the policy decides) until one passes every hidden test
+    rows: str = ""                                    # dataset JSONL; required for workload solve
+    workers: int = 32                                 # problems at a time
+    harness_config: str = "harness/configs/cptool-online.yaml"   # needs online_grade and stop_on_pass
+    traj_dir: str = ""                                # every attempt's trajectory ("" = <out>/traj_<label>)
+    limit: int = 0                                    # first N rows only (smoke tests)
+    report_budgets: list = field(default_factory=lambda: [16384, 32768, 65536, 98304, 131072])   # P(solved within T)
 
 
 @dataclass
@@ -197,6 +236,9 @@ class Spec:
     gate: GateSpec = field(default_factory=GateSpec)
     agent: AgentSpec = field(default_factory=AgentSpec)
     branch: BranchSpec = field(default_factory=BranchSpec)
+    grader: GraderSpec = field(default_factory=GraderSpec)
+    policy: PolicySpec = field(default_factory=PolicySpec)
+    solve: SolveSpec = field(default_factory=SolveSpec)
 
     # ---- resolved paths and names
     def root(self) -> Path:
@@ -240,6 +282,19 @@ class Spec:
     def mimoagent(self) -> Path:
         return Path(self.paths.mimoagent or self.root() / "repos/mimoagent").expanduser()
 
+    def traj_dir(self) -> Path:
+        return Path(self.solve.traj_dir).expanduser() if self.solve.traj_dir else self.out() / f"traj_{self.label}"
+
+
+def _module(path: Path, name: str):
+    """A module of the package that the harness also runs on its own (no package imports), loaded by file."""
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, path)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod          # dataclasses look their module up while the class is built
+        spec.loader.exec_module(mod)
+    return sys.modules[name]
+
 
 def validate(spec: Spec) -> None:
     s = spec.server
@@ -277,6 +332,18 @@ def validate(spec: Spec) -> None:
         raise ValueError("branch.from_agent needs the workloads agent, then branch")
     if spec.gate.enabled and not {"agent", "branch"} & set(spec.workloads):
         raise ValueError("gate.enabled only applies to the agent and branch workloads")
+    registry = _module(PKG / "graders/__init__.py", "_graders").REGISTRY
+    if spec.grader.name not in registry:
+        raise ValueError(f"grader.name {spec.grader.name!r} not in {sorted(registry)}")
+    if spec.grader.name == "cp_remote" and not spec.grader.url:
+        raise ValueError("grader cp_remote needs grader.url (graders/judge_server.py)")
+    pol = _module(PKG / "harness/policies.py", "_policies")
+    if {f.name for f in fields(PolicySpec)} != {f.name for f in fields(pol.Policy)}:
+        raise ValueError("config.PolicySpec and harness/policies.py Policy have different fields")
+    if spec.policy.name not in pol.POLICIES:
+        raise ValueError(f"policy.name {spec.policy.name!r} not in {pol.POLICIES}")
+    if "solve" in spec.workloads and not spec.solve.rows:
+        raise ValueError("workload solve needs solve.rows (a dataset JSONL)")
 
 
 def load_specs(path: str, overrides: list[str] | None = None, site: str | None = None) -> list[Spec]:

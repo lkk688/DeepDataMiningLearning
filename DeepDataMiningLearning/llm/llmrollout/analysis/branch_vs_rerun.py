@@ -10,7 +10,7 @@ For a token budget T, a problem is solved when a solved attempt completes within
 order (the mean over orders); attempts run out before T when a strategy has too few. Also: solves per million output
 tokens, and for each stuck state the B rollout's own continuation vs its branches.
 
-  python tools/branch_vs_rerun.py --a <independent run dirs...> --b <out>/agent_<label> \
+  python analysis/branch_vs_rerun.py --a <independent run dirs...> --b <out>/agent_<label> \
       --states <out>/states_<label>.jsonl --branches <out>/branch_<label>.jsonl [--problems ids.txt] [--json out.json]
   run dirs: harness outputs with K >= 2 (<dir>/<instance>/rollout_<k>/) or K = 1 (<dir>/<instance>/)
 """

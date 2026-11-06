@@ -3,8 +3,9 @@
 The agent works in a persistent sandbox (agentrl/py-judge:0: python 3.12, g++; --network none) with the harness's
 tools (bash, read, write, edit, grep, glob). It sees /work/problem.md and, where the problem set has public tests
 (LiveCodeBench), /work/examples/ with a runner /work/run_examples.py. It must leave its answer in /work/solution.py.
-Hidden tests never enter the sandbox: after the agent stops, the file is copied out and graded on the host with
-lib/cp/stdio_grade.py (LCB testing_util, per-test mode, the validated grader) against every test of the problem.
+Hidden tests never enter the sandbox: after the agent stops, the file is copied out and graded on the host by the
+run's grader (../graders: cp_stdio by default, LCB testing_util in per-test mode, the validated grader) against every
+test of the problem. The grader is configuration ($LLMROLLOUT_GRADER, or the row's `grader` field).
 
 Scoring contract (unit-tested by lib/cp/cptool_check.py before any measurement):
   reward = 1 iff /work/solution.py exists, is non-empty and passes every hidden test, else 0
@@ -19,26 +20,40 @@ runs can be compared at the same generation budget. A turn cut off at max_tokens
 as it would in the base loop: the agent is told it was cut off and continues while budget remains (smoke test
 2026-10-08: 2 of 5 rollouts had ended after one 32k turn without ever writing the file).
 """
-import atexit, hashlib
+import hashlib
+import importlib.util
 import json
 import os
 import re
 import shlex
 import sys
 import tempfile
-import threading
 import time
 from dataclasses import dataclass
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import stdio_grade  # noqa: E402
+
+
+def _load_graders():
+    """../graders as the package `graders`, without putting the whole llmrollout folder on sys.path."""
+    if "graders" not in sys.modules:
+        d = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "graders")
+        spec = importlib.util.spec_from_file_location("graders", os.path.join(d, "__init__.py"),
+                                                      submodule_search_locations=[d])
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["graders"] = mod
+        spec.loader.exec_module(mod)
+    return sys.modules["graders"]
+
+
+graders = _load_graders()
+import cp_stdio  # noqa: E402  (graders/ is on sys.path now: problem data and extract_code)
 
 from mimoagent import Environment  # noqa: E402
 from mimoagent.environments.datasets.base import REWARD_TESTBED_CORRUPTED, DatasetEnvironment  # noqa: E402
 
 DATASET_TYPE = "cptool"
 WORK = "/work"
-_POOL = {"pool": None}
 
 RUN_EXAMPLES = r'''#!/usr/bin/env python3
 """Run /work/solution.py on the public examples in /work/examples (stdin problems) or call the method named in
@@ -80,9 +95,6 @@ TRUNCATED_MSG = ("Your previous response was cut off at the length limit before 
                  "more concisely: write /work/solution.py now, test it, and refine it if needed.")
 
 
-_POOL_LOCK = threading.Lock()
-
-
 def _kill_on_timeout_class():
     from mimoagent.environments.docker import DockerEnvironment
 
@@ -115,16 +127,6 @@ def __getattr__(name):  # environment_class: cptool_env.KillOnTimeoutDockerEnvir
     raise AttributeError(name)
 
 
-def judge_pool():
-    # one pool per process: rollouts run in threads, and without the lock every thread that graded first built its own
-    # pool (2026-10-10: 28 worker threads -> 448 judge containers on one GPU's run)
-    with _POOL_LOCK:
-        if _POOL["pool"] is None:
-            _POOL["pool"] = stdio_grade.make_pool(int(os.environ.get("CPTOOL_JUDGES", "8")))
-            atexit.register(_POOL["pool"].close)
-        return _POOL["pool"]
-
-
 class CPToolEnvironment(DatasetEnvironment):
     REPO_PATH = WORK
     HAS_VERIFIER = True
@@ -134,6 +136,7 @@ class CPToolEnvironment(DatasetEnvironment):
         super().__init__(base_env, instance)
         self.set, self.pid = instance["cp_set"], instance["cp_id"]
         self.func_name = instance.get("func_name")
+        self.answer_file = answer_file(instance)
         self._solution: bytes | None = None
 
     @classmethod
@@ -160,7 +163,7 @@ class CPToolEnvironment(DatasetEnvironment):
     def _capture_model_diff(self) -> tuple[str, str]:
         self._solution = None
         try:
-            res = self.execute(f"test -f {WORK}/solution.py && base64 {WORK}/solution.py || echo __NOFILE__", timeout=120)
+            res = self.execute(f"test -f {self.answer_file} && base64 {self.answer_file} || echo __NOFILE__", timeout=120)
             out = str(res.get("output", ""))
             if "__NOFILE__" in out:
                 self._solution = b""
@@ -174,9 +177,9 @@ class CPToolEnvironment(DatasetEnvironment):
     def _do_calculate_reward(self, timeout=None, model_patch: str = "") -> tuple[float, str, dict]:
         if self._solution is None:
             return 0.0, "solution capture failed", {"error_category": REWARD_TESTBED_CORRUPTED, "resolved": False}
-        rw, out, extra = grade_solution(self.set, self.pid, self._solution, self.func_name)
+        rw, out, extra = grade_answer(self.instance, self._solution)
         # diagnosis only (never graded): did the final message hold code although the file was missing or wrong?
-        extra["last_message_has_code"] = bool(stdio_grade.extract_code(self._doer_result or ""))
+        extra["last_message_has_code"] = bool(cp_stdio.extract_code(self._doer_result or ""))
         extra.update(agent_stats(getattr(self, "_doer_agent", None)))
         return rw, out, extra
 
@@ -199,44 +202,26 @@ def agent_stats(agent) -> dict:
     return stats
 
 
-def _grade_remote(url, set_, pid, code, budget=90, tries=3):
-    """judge_server.py /grade (same stdio_grade per-test mode and budget) -> the dict shape of stdio_grade.grade."""
-    import time
-    import urllib.request
-    body = json.dumps({"items": [{"set": set_, "id": pid, "code": code}], "mode": "per_test", "budget": budget}).encode()
-    err = None
-    for k in range(tries):
-        try:
-            req = urllib.request.Request(url.rstrip("/") + "/grade", data=body, headers={"Content-Type": "application/json"})
-            r = json.loads(urllib.request.urlopen(req, timeout=900).read())["results"][0]
-            if str(r.get("error") or "").startswith("judge:"):
-                raise RuntimeError(r["error"])
-            return {"passed": r["passed"], "total": r["total"], "frac": r["frac"], "reward": 1.0 if r["full"] else 0.0,
-                    "meta": {"error": r.get("error")}}
-        except Exception as e:  # noqa: BLE001 - retried, then reported as an infra fault (masked, not a false 0)
-            err = e
-            time.sleep(5 * (k + 1))
-    return {"passed": 0, "total": 0, "frac": 0.0, "reward": 0.0, "meta": {"error": f"runner failed: judge service {err!r}"[:300]}}
+def answer_file(instance) -> str:
+    """The file in the sandbox that is the answer: the grader's (cp_stdio: /work/solution.py)."""
+    return graders.for_instance(instance).answer_file
 
 
-def grade_solution(set_, pid, solution: bytes, func_name=None):
-    """The scoring contract, shared with the unit check."""
+def grade_answer(instance, solution: bytes):
+    """The scoring contract, shared with the unit check, online grading and the analysis: (reward, detail, extra).
+    reward = 1 iff the answer file exists, is non-empty and the grader resolves it; a judge fault is not a grade
+    (extra.error_category, the result is masked)."""
     code = solution.decode("utf-8", "replace")
     extra = {"no_file": not code.strip(), "size": len(solution),
              "solution_sha1": hashlib.sha1(solution).hexdigest(), "resolved": False}
     if not code.strip():
-        return 0.0, "no /work/solution.py", {**extra, "frac": 0.0}
-    url = os.environ.get("CPTOOL_JUDGE_URL")
-    if url:  # P4 training: every rollout's env actor is its own process, so grading goes to lib/cp/judge_server.py
-        g = _grade_remote(url, set_, pid, code)
-    else:
-        t = stdio_grade.load_tests(set_, pid)
-        g = stdio_grade.grade(judge_pool(), code, t["inputs"], t["outputs"], func_name, mode="per_test")
-    if str(g["meta"].get("error", "")).startswith("runner failed"):
-        return 0.0, str(g["meta"])[:2000], {**extra, "frac": 0.0, "error_category": REWARD_TESTBED_CORRUPTED}
-    full = g["reward"] == 1.0
-    extra.update(frac=g["frac"], passed=g["passed"], total=g["total"], resolved=full)
-    return float(full), f"passed {g['passed']}/{g['total']} hidden tests", extra
+        return 0.0, f"no {answer_file(instance)}", {**extra, "frac": 0.0}
+    g = graders.for_instance(instance).grade(instance, solution)
+    extra["grader"] = g["grader"]
+    if g["infra"]:
+        return 0.0, g["detail"], {**extra, "frac": 0.0, "error_category": REWARD_TESTBED_CORRUPTED}
+    extra.update(frac=g["frac"], passed=g["passed"], total=g["total"], resolved=g["resolved"])
+    return float(g["resolved"]), g["detail"], extra
 
 
 TRUNCATED_MSG_FOCUSED = ("Your previous response was cut off at the length limit before you used a tool or finished. "
@@ -318,6 +303,8 @@ def make_budget_agent_class():
         stuck_after_tokens: int = 0
         stuck_lo: float = 0.5
         stuck_turns: int = 3
+        # true: the rollout ends at its stuck point (exit Stuck; restart_at_stuck in harness/policies.py)
+        stop_on_stuck: bool = False
         # true: a call rejected because input + max_tokens exceeds the server's context is sent again with the
         # max_tokens that fits (from the server's error message); with less than fit_context_min left, the rollout
         # ends like the token budget (LimitsExceeded: graded as usual) instead of a ModelQueryError
@@ -326,6 +313,9 @@ def make_budget_agent_class():
 
     class SolvedEarly(TerminatingException):
         """The answer file passes every hidden test (stop_on_pass)."""
+
+    class Stuck(TerminatingException):
+        """The rollout reached its stuck point (stop_on_stuck)."""
 
     class BudgetMimocodeAgent(MimocodeAgent):
         """mimocode-agent with a cumulative output-token budget per rollout (+ optional harness-plus options)."""
@@ -340,6 +330,7 @@ def make_budget_agent_class():
             self.harness_events: list = []
             self._t0 = time.monotonic()
             self._online = bool(c.online_grade or c.stop_on_pass or c.keep_best or c.stuck_after_tokens)
+            self._answer = None          # the answer file (the grader's), read when the instance is known
             self._grades: dict = {}      # sha1 -> {"frac", "resolved", "code"}; a version is graded once
             self._cur_sha, self._best_sha, self._best_turn, self._solved = None, None, 0, False
             self.curve: list = []
@@ -388,10 +379,15 @@ def make_budget_agent_class():
         def _turns(self) -> int:
             return sum(m.get("role") == "assistant" for m in self.messages)
 
+        def _answer_file(self, inst) -> str:
+            if self._answer is None:
+                self._answer = answer_file(inst)
+            return self._answer
+
         def _read_answer(self) -> bytes:
             import base64
-            out = self.sandbox_exec(f"test -f {WORK}/solution.py && base64 {WORK}/solution.py || echo __NOFILE__",
-                                    timeout=120)["output"]
+            f = self._answer or f"{WORK}/solution.py"
+            out = self.sandbox_exec(f"test -f {f} && base64 {f} || echo __NOFILE__", timeout=120)["output"]
             return b"" if "__NOFILE__" in out else base64.b64decode("".join(out.split()))
 
         def online_check(self) -> None:
@@ -401,13 +397,13 @@ def make_budget_agent_class():
             inst = getattr(self.env, "cptool_instance", None)
             if not self._online or inst is None:
                 return
-            out = self.sandbox_exec(f"sha1sum {WORK}/solution.py 2>/dev/null || echo __NOFILE__", timeout=60)["output"]
+            out = self.sandbox_exec(f"sha1sum {self._answer_file(inst)} 2>/dev/null || echo __NOFILE__", timeout=60)["output"]
             sha = "" if "__NOFILE__" in out or not out.strip() else out.split()[0]
             c, turn = self.config, self._turns()
             if sha != self._cur_sha:
                 if sha not in self._grades:
                     code = self._read_answer() if sha else b""
-                    rw, _, extra = grade_solution(inst["cp_set"], inst["cp_id"], code, inst.get("func_name"))
+                    rw, _, extra = grade_answer(inst, code)
                     if extra.get("error_category"):  # judge fault: not a grade, try again after the next step
                         self.mark("online_grade_infra")
                         return
@@ -426,6 +422,8 @@ def make_budget_agent_class():
                 self.stuck = {"prefix_len": len(self.messages), "turn": turn, "tokens": self._used(),
                               "best_frac": best, "frac": self._grades[self._cur_sha]["frac"]}
                 self.mark("stuck")
+                if c.stop_on_stuck and not self._solved:
+                    self._stop_stuck = True
 
         def restore_best(self) -> None:
             """keep_best: write the best-graded version back when the final file grades lower (never raises)."""
@@ -438,7 +436,7 @@ def make_budget_agent_class():
                 if best["frac"] > cur:
                     import base64
                     b64 = base64.b64encode(best["code"]).decode()
-                    self.sandbox_exec(f"printf %s '{b64}' | base64 -d > {WORK}/solution.py", timeout=120)
+                    self.sandbox_exec(f"printf %s '{b64}' | base64 -d > {self._answer or WORK + '/solution.py'}", timeout=120)
                     self._cur_sha, self.restored_best = self._best_sha, True
                     self.mark(f"restored_best {cur:.2f}->{best['frac']:.2f}")
             except Exception as e:  # noqa: BLE001 - the rollout is graded as it stands
@@ -457,6 +455,8 @@ def make_budget_agent_class():
         def query(self) -> dict:
             if self._solved:  # raised here, inside the step, so run() ends normally with this status
                 raise SolvedEarly("/work/solution.py passes every hidden test; the rollout ends here.")
+            if getattr(self, "_stop_stuck", False):
+                raise Stuck("The rollout is stuck (no progress on the hidden tests); it ends here.")
             budget = self.config.output_token_budget
             before = out_tokens(self.model)
             if before + self.config.prefix_output_tokens >= budget:
@@ -716,13 +716,13 @@ def task_text(row):
 def prep(set_, ids, out):
     """problems.jsonl rows of a stdio set -> mimoagent rows (dataset_type cptool)."""
     want = set(ids)
-    rows = [json.loads(l) for l in open(stdio_grade.STDIO / set_ / "problems.jsonl")]
+    rows = [json.loads(l) for l in open(cp_stdio.STDIO / set_ / "problems.jsonl")]
     rows = [r for r in rows if r["id"] in want]
     with open(out, "w") as f:
         for r in sorted(rows, key=lambda r: ids.index(r["id"])):
             pub = []
             if r.get("n_public"):
-                t = stdio_grade.load_tests(set_, r["id"])
+                t = cp_stdio.load_tests(set_, r["id"])
                 pub = [{"input": i, "output": o} for i, o in list(zip(t["inputs"], t["outputs"]))[: r["n_public"]]]
             r["public_tests"] = pub
             task, stmt = task_text(r)

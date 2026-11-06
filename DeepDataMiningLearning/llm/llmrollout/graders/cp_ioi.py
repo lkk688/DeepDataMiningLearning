@@ -13,16 +13,18 @@ What differs: Piston compiled once per test; here a submission is compiled once 
 binaries, inside long-lived `agentrl/cpp-judge:0` containers (configs/cp/Dockerfile) with --network none, one CPU,
 a memory cap and a pid cap each. Problems (lib/cp/prep_ioi.py) are mounted read-only.
 
-  python ioi_grade.py validate [--limit N] [--workers 16] [--out runs/cp/ioi_validate.jsonl]
+  python cp_ioi.py validate [--limit N] [--workers 16] [--out runs/cp/ioi_validate.jsonl]
       grade every official/sample solution and compare status and subtask score with open-r1's reference result
-  python ioi_grade.py grade --key 2024_nile --code sol.cpp [--subtask 01-equal] [--all-tests]
+  python cp_ioi.py grade --key 2024_nile --code sol.cpp [--subtask 01-equal] [--all-tests]
 """
-import argparse, json, os, queue, shutil, subprocess, sys, threading, time, uuid
+import argparse, json, os, shutil, sys, threading, time, uuid
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-A = Path(os.environ.get("AGENTRL_ROOT", "/data0/Developer/agentrl"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from judge_pool import A, Pool, dexec  # noqa: E402
+
 IOI = A / "data/cp/ioi"
 SETUP = A / "repos/ioi/run_tests/custom_setup"
 IMAGE = os.environ.get("CPP_JUDGE_IMAGE", "agentrl/cpp-judge:0")
@@ -30,6 +32,14 @@ IMAGE = os.environ.get("CPP_JUDGE_IMAGE", "agentrl/cpp-judge:0")
 # open-r1's judge. Validation (TUTORIAL 13.1): score agreement 97.4% at 2x, 99.1% at 3x (9 reference-TLE subtask
 # results then pass); Batch agrees 99.9% at 1x.
 COMM_TL_SCALE = 3.0
+
+
+def make_pool(n, cpus=1.0, memory="4g"):
+    """Judge containers with the problems and open-r1's compile/run scripts mounted read-only."""
+    return Pool(n, A / "runs/cp/judge_scratch", IMAGE, cpus=cpus, memory=memory,
+                mounts=[f"{IOI / 'problems'}:/problems:ro", f"{SETUP}:/setup:ro"])
+
+
 STATUS_PRIO = {"CE": -1, "RE": 0, "WA": 1, "MLE": 2, "TLE": 3, "PA": 4, "AC": 5, "SKIPPED": 999}
 
 
@@ -56,55 +66,6 @@ def test_status(score, feedback):  # open-r1 scoring._extract_single_status
 
 def load_problem(key):
     return json.loads((IOI / "problems" / key / "problem.json").read_text())
-
-
-class Pool:
-    """N long-lived judge containers; `with pool.get() as box:` hands one out."""
-
-    def __init__(self, n, scratch, cpus=1, memory="4g", image=None, mounts=None):
-        self.scratch = Path(scratch); self.scratch.mkdir(parents=True, exist_ok=True)
-        self.q, self.names = queue.Queue(), []
-        if mounts is None:  # IOI: problems and open-r1's compile/run scripts
-            mounts = [f"{IOI / 'problems'}:/problems:ro", f"{SETUP}:/setup:ro"]
-        vols = [x for m in mounts for x in ("-v", m)]
-        # a launcher can label its judges (AGENTRL_JUDGE_LABEL) and remove them by label when it exits, since worker
-        # processes that create their own pools are not guaranteed to close them
-        lab = os.environ.get("AGENTRL_JUDGE_LABEL")
-        vols += ["--label", f"agentrl.judge={lab}"] if lab else []
-        for _ in range(n):
-            name = f"agentrl-judge-{uuid.uuid4().hex[:8]}"
-            subprocess.run(["docker", "run", "-d", "--rm", "--name", name, "--network", "none", "--init",
-                            "--user", f"{os.getuid()}:{os.getgid()}", f"--cpus={cpus}", f"--memory={memory}",
-                            f"--memory-swap={memory}", "--pids-limit=512",
-                            "-v", f"{self.scratch}:/scratch", *vols, image or IMAGE, "sleep", "infinity"],
-                           check=True, capture_output=True, timeout=120)
-            self.names.append(name); self.q.put(name)
-
-    def get(self):
-        pool = self
-
-        class _Lease:
-            def __enter__(self):
-                self.name = pool.q.get(); return self.name
-
-            def __exit__(self, *exc):
-                pool.q.put(self.name)
-        return _Lease()
-
-    def close(self):
-        for n in self.names:
-            subprocess.run(["docker", "rm", "-f", n], capture_output=True, timeout=60)
-
-
-def dexec(box, script, timeout):
-    """Run `script` in container `box`; returns (rc, stdout, stderr); rc 124 when our outer timeout fired."""
-    try:
-        p = subprocess.run(["docker", "exec", box, "bash", "-c", script], capture_output=True, timeout=timeout)
-        return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
-    except subprocess.TimeoutExpired:
-        subprocess.run(["docker", "exec", box, "bash", "-c", "pkill -9 -u $(id -u) -f 'graders/|checker' || true"],
-                       capture_output=True, timeout=30)
-        return 124, "", "outer timeout"
 
 
 def grade(pool, key, code, subtasks=None, early_stop=True, fix_includes=True, tl_scale=None):
@@ -166,6 +127,36 @@ def grade(pool, key, code, subtasks=None, early_stop=True, fix_includes=True, tl
     return results
 
 
+class IOIGrader:
+    """Grader cp_ioi: a C++ submission on an IOI problem (row field ioi_key), every subtask; frac = points scored /
+    points available, resolved = full points. A compile error is a 0, a judge fault an infra result."""
+    answer_file = "/work/solution.cpp"
+
+    def __init__(self, name="cp_ioi", judges=4, **_):
+        self.name, self.judges, self._pool, self._lock = name, int(judges), None, threading.Lock()
+
+    def grade(self, instance, answer):
+        with self._lock:
+            if self._pool is None:
+                self._pool = make_pool(self.judges)
+        try:
+            res = grade(self._pool, instance["ioi_key"], answer.decode("utf-8", "replace"))
+        except Exception as e:  # noqa: BLE001 - judge fault, not a grade
+            return {"reward": 0.0, "resolved": False, "frac": 0.0, "passed": 0, "total": 0,
+                    "detail": f"runner failed: {e!r}"[:2000], "infra": f"runner failed: {e!r}"[:300], "grader": self.name}
+        got, pts = sum(r["weighted_score"] for r in res.values()), sum(r["points"] for r in res.values())
+        full = bool(res) and all(r["score"] == 1.0 for r in res.values())
+        return {"reward": float(full), "resolved": full, "frac": got / pts if pts else 0.0,
+                "passed": sum(r["score"] == 1.0 for r in res.values()), "total": len(res),
+                "detail": f"{got}/{pts} points, subtasks " + " ".join(f"{k}:{r['status']}" for k, r in res.items()),
+                "infra": "", "grader": self.name}
+
+    def close(self):
+        if self._pool is not None:
+            self._pool.close()
+            self._pool = None
+
+
 def run_test(box, work, key, name, time_limit):
     t = f"/problems/{key}/tests/{name}"
     script = (f"cd /scratch/{work} && rm -f input.txt correct_output.txt && cp {t}.in input.txt && "
@@ -205,7 +196,7 @@ def validate(a):
     if a.limit:
         todo = todo[: a.limit]
     print(f"{len(groups)} solutions ({len(rows)} solution x subtask rows); grading {len(todo)}", flush=True)
-    pool = Pool(a.workers, A / "runs/cp/judge_scratch", cpus=a.cpus)
+    pool = make_pool(a.workers, cpus=a.cpus)
     lock = threading.Lock()
 
     def one(g):
@@ -288,7 +279,7 @@ def main():
     elif a.cmd == "summary":
         summarize(a.out)
     else:
-        pool = Pool(1, A / "runs/cp/judge_scratch")
+        pool = make_pool(1)
         try:
             res = grade(pool, a.key, Path(a.code).read_text(), subtasks=set(a.subtask) if a.subtask else None,
                         early_stop=not a.all_tests)

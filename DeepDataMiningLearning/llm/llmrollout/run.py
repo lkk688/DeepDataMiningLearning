@@ -9,7 +9,8 @@
 The output folder (out_dir, default <paths.runs>/<name>) holds, per variant: config.<label>.yaml (the resolved spec),
 server.<label>.log, the workloads' logs and rows (rollouts.jsonl, passk.jsonl, agent.jsonl, agent_<label>/), and
 <label>.done. A variant that is already done is skipped, so a run can be resumed or extended with new variants.
-queue.log records what ran; `python -m llmrollout.summarize <out>` tabulates it.
+queue.log records what ran. REPORT.md (report.py) is rewritten after every variant and at the end: dates, git commit,
+config, what differs between the variants, and the results; `python -m llmrollout.summarize <out>` prints the tables.
 """
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from . import report
 from .config import ENGINES, PKG, PRESETS, WORKLOADS, load_specs, save_config
 from .servers import make_server
 from .servers.sglang import patch_env
@@ -48,6 +50,13 @@ def hooks(spec, which: str, out: Path) -> None:
         cmd = cmd.format(clients=spec.clients())
         r = subprocess.run(cmd, shell=True, capture_output=True, text=True)
         log_line(out, f"{spec.label} {which} rc={r.returncode}: {cmd} {r.stdout.strip()[-200:]}")
+
+
+def write_report(out: Path) -> None:
+    try:
+        log_line(out, f"report: {report.write(out)}")
+    except Exception as e:  # noqa: BLE001 - a report problem never stops the queue
+        log_line(out, f"report failed: {e!r}")
 
 
 def run_variant(spec) -> str:
@@ -83,6 +92,7 @@ def run_variant(spec) -> str:
         server.stop()
         hooks(spec, "post_stop", out)
         done.write_text(status + "\n")
+        write_report(out)
     return status
 
 
@@ -117,6 +127,8 @@ def main():
         return
     for s in specs:
         run_variant(s)
+    if specs:
+        write_report(specs[0].out())
 
 
 if __name__ == "__main__":
