@@ -1,0 +1,28 @@
+# How to go on from a stuck rollout? A quick screen (about an hour on one H200) on states taken from an online-graded
+# run (configs/flashnext_branch_vs_rerun.yaml): for each stuck rollout, m continuations of each of
+#   stuck       the full history up to the stuck point
+#   peak        the history cut back to the turn that wrote its best version
+#   fresh_file  a fresh conversation with that best version in /work/solution.py
+# all with the same output budget left and online grading (stop on pass). Context 131,072 with fit_context, so no
+# continuation ends on a context-length rejection.
+#   python harness/branch.py states <run>/agent_online --rows <rows> --tokenizer <model>/tokenizer.json --budget 65536 \
+#       --kinds stuck,peak,fresh_file --max-per-rollout 3 --out states.jsonl     (then a subset of source rollouts)
+#   python -m llmrollout -c llmrollout/configs/flashnext_branch_methods.yaml --site llmrollout/configs/sites/h200_shared.yaml \
+#       server.gpu=6 branch.states=$PWD/states.jsonl
+defaults: [base.yaml]
+name: flashnext_branch_methods
+workloads: [branch]
+server:
+  mtp: 0
+  context_len: 131072
+  max_running: 64
+  mem_fraction: 0.92
+  schedule_policy: lpm
+patch: {branch_slots: true, episode_ttl_s: 30}
+branch:
+  m: 2
+  workers: 32
+  judges: 16
+  harness_config: harness/configs/cptool-online.yaml
+variants:
+  - {label: methods}

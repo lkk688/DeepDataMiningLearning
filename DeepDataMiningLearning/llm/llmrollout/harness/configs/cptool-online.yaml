@@ -6,6 +6,8 @@
 #   - stuck_*: the first point past 24,576 output tokens where the best fraction is in [0.5, 1) and has not improved
 #     for 3 turns is recorded (agent_stuck) as a branch point; the rollout goes on. 24-40K tokens in with 0.5-1 of the
 #     tests passing, 13-30% of earlier Flash-Next rollouts ended solved (harness/snapshot.py curves).
+# fit_context: a call whose input + max_tokens exceeds the server context is retried with the max_tokens that fits
+# (29% of rollouts at a 65,536 context ended on that rejection otherwise); too little room ends it like the budget.
 # The curve [turn, output tokens, frac, sha1] of every rollout goes to reward_extra_info.json (agent_curve).
 use_dataset_env: true
 
@@ -30,6 +32,7 @@ agent:
   stuck_after_tokens: 24576
   stuck_lo: 0.5
   stuck_turns: 3
+  fit_context: true                # a call that would overflow the context gets the max_tokens that fits
 
 environment:
   cwd: "/work"

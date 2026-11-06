@@ -14,6 +14,7 @@ name: flashnext_branch_vs_rerun
 workloads: [agent, branch]
 server:
   mtp: 0
+  context_len: 131072                              # 65,536 cut 29% of rollouts and 36% of branches on context
   max_running: 64
   mem_fraction: 0.92
   schedule_policy: lpm                             # returning episodes (long cached prefix) are admitted first

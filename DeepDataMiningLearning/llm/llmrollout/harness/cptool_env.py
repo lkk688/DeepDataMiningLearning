@@ -281,7 +281,7 @@ def per_call_cap(model) -> int:
 def make_budget_agent_class():
     import json as _json
     from dataclasses import field as _field
-    from mimoagent.agents.base import FormatError, LimitsExceeded, TerminatingException, _model_io_tokens
+    from mimoagent.agents.base import FormatError, LimitsExceeded, ModelQueryError, TerminatingException, _model_io_tokens
     from mimoagent.agents.default import _collect_tool_calls
     from mimoagent.agents.mimocode import MimocodeAgent
     from mimoagent.agents.mimocode.mimocode_agent import MimocodeAgentConfig, _extract_stray_tool_call
@@ -318,6 +318,11 @@ def make_budget_agent_class():
         stuck_after_tokens: int = 0
         stuck_lo: float = 0.5
         stuck_turns: int = 3
+        # true: a call rejected because input + max_tokens exceeds the server's context is sent again with the
+        # max_tokens that fits (from the server's error message); with less than fit_context_min left, the rollout
+        # ends like the token budget (LimitsExceeded: graded as usual) instead of a ModelQueryError
+        fit_context: bool = False
+        fit_context_min: int = 1024
 
     class SolvedEarly(TerminatingException):
         """The answer file passes every hidden test (stop_on_pass)."""
@@ -466,14 +471,42 @@ def make_budget_agent_class():
                 self.messages = self._view(full)
                 n_view = len(self.messages)
                 try:
-                    out = super().query()
+                    out = self._query_fit()
                 finally:
                     new = self.messages[n_view:]
                     self.messages = full + new
             else:
-                out = super().query()
+                out = self._query_fit()
             self._last_out = out_tokens(self.model) - before
             return out
+
+        def get_model_query_kwargs(self) -> dict:
+            kw = super().get_model_query_kwargs()
+            if getattr(self, "_fit_max_tokens", 0):
+                kw = {**kw, "max_tokens": self._fit_max_tokens}
+            return kw
+
+        def _query_fit(self):
+            """fit_context: on a context-length rejection, retry once with the max_tokens that fits."""
+            c = self.config
+            self._fit_max_tokens = 0
+            try:
+                return super().query()
+            except ModelQueryError as e:
+                if not c.fit_context:
+                    raise
+                msg = str(e)
+                ctx = re.search(r"maximum context length (?:of |is )?(\d+)", msg)
+                inp = re.search(r"(\d+) tokens from the input", msg) or re.search(r"(\d+) (?:input|prompt) tokens", msg)
+                if not (ctx and inp):
+                    raise
+                room = int(ctx.group(1)) - int(inp.group(1)) - 32
+                if room < c.fit_context_min:
+                    self.mark("context_full")
+                    raise LimitsExceeded(f"context full: {inp.group(1)} input tokens of {ctx.group(1)}") from e
+                self.mark(f"fit_context {room}")
+                self._fit_max_tokens = room
+                return super().query()
 
         def _view(self, msgs):
             """system + task, a state message when turns were dropped, then the last `history_window` turns (a turn
@@ -509,7 +542,7 @@ def make_budget_agent_class():
                     f"{body}\nThe most recent turns follow.")
 
         def _cut(self):
-            cap = per_call_cap(self.model)
+            cap = getattr(self, "_fit_max_tokens", 0) or per_call_cap(self.model)
             return bool(cap) and getattr(self, "_last_out", 0) >= cap - 64
 
         def _truncated_msg(self):

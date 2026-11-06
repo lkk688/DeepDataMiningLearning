@@ -8,6 +8,11 @@ to recover from:
   stop    everything before the final assistant message of a rollout that stopped by itself with a wrong file
   stuck   where an online-graded rollout got stuck half-correct (cptool_env BudgetConfig.stuck_after_tokens records
           agent_stuck); taken from every rollout, solved ones too, so "continue" and "branch" start from the same state
+  peak    the same stuck rollout, cut back to the turn that wrote its best-graded version (before it went astray)
+  fresh_file  the peak state's /work (the best version in /work/solution.py) under a fresh conversation: the task
+          and a note that an earlier attempt left its code there; whether the history matters or only the file
+  The three online kinds get the same output budget left (the stuck point's tokens count as spent): they are three
+  ways to go on from the moment the rollout got stuck.
 Each state is replayed in a fresh sandbox: every tool call of the prefix is executed again in order (outputs
 discarded), which rebuilds /work and the agent's tool state; then the agent continues from the prefix messages with
 the remaining output budget (98,304 minus the prefix's assistant tokens, counted with the model's tokenizer as the
@@ -34,6 +39,26 @@ sys.path.insert(0, HERE)
 BUDGET = 98304
 _ERR = re.compile(r"Traceback|Error\b|\bFAIL|failed|Wrong|mismatch|expected|Timeout|timed out|Killed", re.I)
 TRUNC_HEAD = "Your previous response was cut off at the length limit"
+ONLINE_KINDS = {"stuck", "peak", "fresh_file"}
+RESET_NOTE = ("An earlier attempt at this task left its code in /work/solution.py. It may be wrong or incomplete: check "
+              "it against the problem, test it, and fix it or rewrite it. The answer is /work/solution.py.")
+
+
+def online_points(msgs, reward):
+    """[(kind, prefix length, reset_context)] of a rollout with agent_stuck: the stuck point, and the end of the turn
+    that wrote the best version graded up to it (peak, and fresh_file replaying the same prefix)."""
+    st = reward.get("agent_stuck")
+    if not st:
+        return []
+    starts = [i for i, m in enumerate(msgs) if m["role"] == "assistant"]
+    curve = [c for c in reward.get("agent_curve") or [] if c[0] <= st["turn"]]
+    pts = [("stuck", st["prefix_len"], False)]
+    if curve:
+        best = max(c[2] for c in curve)
+        tb = next(c[0] for c in curve if c[2] == best)          # turn = assistant messages so far
+        Lb = starts[tb] if tb < len(starts) else len(msgs)       # through that turn's tool results
+        pts += [("peak", Lb, False), ("fresh_file", Lb, True)]
+    return pts
 
 
 def render_assistant(m):
@@ -91,9 +116,9 @@ def cmd_states(a):
     rows = {json.loads(l)["instance_id"]: json.loads(l) for f in a.rows for l in open(f)}
     keep = set(open(a.problems).read().split()) if a.problems else None
     n, kinds, out = Counter(), Counter(), open(a.out, "w")
-    stuck_only = a.kinds == {"stuck"}
+    online_only = a.kinds <= ONLINE_KINDS
     failed = [r for r in load_rollouts(a.run_dirs, keep)
-              if (r["reward"].get("agent_stuck") if stuck_only else not r["reward"].get("resolved"))
+              if (r["reward"].get("agent_stuck") if online_only else not r["reward"].get("resolved"))
               and (keep is None or r["instance_id"] in keep)]
     if a.best_per_problem:  # branch only from the failed rollouts that came closest (best fraction of tests)
         by = {}
@@ -106,17 +131,19 @@ def cmd_states(a):
         msgs = r["messages"]
         used = [len(tok.encode(render_assistant(m)).ids) if m["role"] == "assistant" else 0 for m in msgs]
         pts = branch_points(msgs, r["exit"], bool(r["reward"].get("no_file"))) if not r["reward"].get("resolved") else []
-        if r["reward"].get("agent_stuck"):
-            pts = sorted(pts + [("stuck", r["reward"]["agent_stuck"]["prefix_len"])], key=lambda p: p[1])
+        pts = [(k, L, False) for k, L in pts]
+        on = online_points(msgs, r["reward"])
+        stuck_spent = sum(used[:on[0][1]]) if on else None
+        pts = sorted(pts + on, key=lambda p: p[1])
         pts = [p for p in pts if p[0] in a.kinds]
         # one state per kind, earliest first, and only where enough budget is left to recover
         seen, chosen = set(), []
-        for kind, L in pts:
-            left = a.budget - sum(used[:L])
-            if kind in seen or left < a.min_left:
+        for kind, L, reset in pts:
+            spent = stuck_spent if kind in ONLINE_KINDS else sum(used[:L])
+            if kind in seen or a.budget - spent < a.min_left:
                 continue
-            seen.add(kind); chosen.append((kind, L, sum(used[:L])))
-        for kind, L, spent in chosen[:a.max_per_rollout]:
+            seen.add(kind); chosen.append((kind, L, spent, reset))
+        for kind, L, spent, reset in chosen[:a.max_per_rollout]:
             # the source run and rollout in the id, so states from several runs of one problem stay distinct
             rd = Path(r["dir"])
             src = rd.parent.parent.name if rd.name.startswith("rollout_") else rd.parent.name
@@ -125,7 +152,7 @@ def cmd_states(a):
                                   "prefix": msgs[:L], "prefix_output_tokens": spent, "src": r["dir"],
                                   "src_frac": r["reward"].get("frac"), "src_no_file": r["reward"].get("no_file"),
                                   "src_exit": r["exit"].split(" - ")[0],
-                                  "src_resolved": bool(r["reward"].get("resolved"))}) + "\n")
+                                  "src_resolved": bool(r["reward"].get("resolved")), "reset_context": reset}) + "\n")
             kinds[kind] += 1
             n["states"] += 1
             if a.limit and n["states"] >= a.limit:
@@ -159,8 +186,12 @@ def continue_one(state, k, config, out_path):
                     agent.execute_action(agent._parse_tool_call(call))
                 except Exception:
                     replay_fail += 1
-        agent.messages = prefix
-        agent._steps_taken = sum(m["role"] == "assistant" for m in prefix)
+        if state.get("reset_context"):  # fresh_file: /work as rebuilt, a new conversation
+            agent.messages = prefix[:2] + [{"role": "user", "content": RESET_NOTE}]
+        else:
+            agent.messages = prefix
+        agent._steps_taken = sum(m["role"] == "assistant" for m in agent.messages)
+        n0 = len(agent.messages)
         agent.extra_template_vars["task"] = state["instance"]["problem_statement"]
         online = getattr(agent, "online_check", None)
         if callable(online):
@@ -185,8 +216,9 @@ def continue_one(state, k, config, out_path):
         reward, _, extra = env.calculate_reward()
         rec.update(reward=reward, frac=extra.get("frac"), no_file=extra.get("no_file"), exit=status,
                    curve=extra.get("agent_curve"), restored_best=extra.get("agent_restored_best"),
+                   events=extra.get("agent_harness_events"),
                    replay_fail=replay_fail, out_tokens=agent.model.token_stats.output_tokens if hasattr(agent.model, "token_stats") else None,
-                   continuation=agent.messages[len(state["prefix"]):])
+                   continuation=agent.messages[n0:])
     except Exception as e:
         rec.update(error=f"{type(e).__name__}: {e}", tb=traceback.format_exc()[-2000:])
     finally:
