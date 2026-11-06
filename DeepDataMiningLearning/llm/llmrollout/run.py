@@ -40,8 +40,11 @@ def log_line(out: Path, text: str) -> None:
 
 def meta(spec) -> dict:
     git = subprocess.run(["git", "-C", str(PKG), "rev-parse", "--short", "HEAD"], capture_output=True, text=True)
+    commit = git.stdout.strip()
+    if not commit and (PKG / "GIT_COMMIT").exists():      # a copy made by tools/sync.sh
+        commit = (PKG / "GIT_COMMIT").read_text().strip()
     return {"label": spec.label, "started": datetime.now().isoformat(timespec="seconds"), "host": socket.gethostname(),
-            "python": platform.python_version(), "git": git.stdout.strip() or None, "argv": sys.argv}
+            "python": platform.python_version(), "git": commit or None, "argv": sys.argv}
 
 
 def hooks(spec, which: str, out: Path) -> None:

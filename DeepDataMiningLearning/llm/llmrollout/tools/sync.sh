@@ -11,6 +11,8 @@ REMOTE=${REMOTE:?set REMOTE to the ssh host}
 REMOTE_DIR=${REMOTE_DIR:-llmrollout_code}
 SSH=${SSH:-ssh}
 $SSH "$REMOTE" "mkdir -p $REMOTE_DIR/llmrollout/clients"
+# the copy is not a git checkout: record the commit (and whether the tree had changes) for meta.<label>.json
+( cd "$LLM" && echo "$(git rev-parse --short HEAD)$(git diff --quiet HEAD -- llmrollout || echo -dirty)" ) > "$LLM/llmrollout/GIT_COMMIT"
 rsync -az -e "$SSH" --delete --exclude '__pycache__' --exclude 'clients/' "$LLM/llmrollout/" "$REMOTE:$REMOTE_DIR/llmrollout/"
 rsync -az -e "$SSH" "$LLM/mac_inference/"{rollout_client.py,prefill_client.py,passk_eval.py,memory_balloon.py} \
   "$REMOTE:$REMOTE_DIR/llmrollout/clients/"
