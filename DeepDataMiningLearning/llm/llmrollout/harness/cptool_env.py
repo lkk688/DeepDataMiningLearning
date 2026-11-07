@@ -95,6 +95,62 @@ TRUNCATED_MSG = ("Your previous response was cut off at the length limit before 
                  "more concisely: write /work/solution.py now, test it, and refine it if needed.")
 
 
+# fork tool (harness/policies.py `fork`): the model splits its attempt into branches, one per approach it names. The
+# agent ends at the call (exit ForkRequested, agent_fork in the reward extras) and harness/solve.py continues the
+# conversation once per approach, each branch in its own sandbox with FORK_BRANCH_MSG as the tool's result.
+FORK_TOOL_TEXT = """Split this attempt into branches that each pursue a different approach.
+
+Use fork when you have identified 2 or 3 genuinely different approaches to the problem (different algorithms or key \
+ideas, not variations of one) and you are not sure which is right: typically once you understand the problem and \
+before you commit to one, or after your approach failed and you see several distinct ways forward. Do not fork to read \
+files or explore, and do not fork for small fixes.
+
+Each branch continues from this exact point, with this whole conversation and its own copy of /work, and is told to \
+pursue one of the approaches you list; it cannot see the other branches. The task is solved if any branch solves it. \
+Your remaining output budget is split evenly among the branches, so each has less room than you have now. You can \
+fork once, and branches cannot fork.
+
+Describe each approach so that a branch can follow it on its own: the key idea, the algorithm and its complexity, and \
+how to implement and test it."""
+FORK_BRANCH_MSG = ("Forked into {k} branches. You are branch {i} of {k}. Pursue this approach:\n{approach}\n\n"
+                   "The other branches pursue:\n{others}\n\nStay with your approach: implement it in /work/solution.py "
+                   "and test it. You have about {budget:,} output tokens.")
+
+
+def make_fork_tool_class():
+    from dataclasses import dataclass as _dc
+    from mimoagent.tools.base import BaseTool, ToolConfig, ToolOutput
+
+    @_dc
+    class ForkConfig(ToolConfig):
+        max_branches: int = 3
+
+    class ForkTool(BaseTool):
+        """The fork tool's name, description and schema; the budget agent intercepts the call (it never runs here)."""
+
+        def _create_config(self, config_dict):
+            return ForkConfig(**config_dict)
+
+        @property
+        def name(self) -> str:
+            return "fork"
+
+        @property
+        def description(self) -> str:
+            return FORK_TOOL_TEXT
+
+        def get_function_parameters(self) -> dict:
+            return {"type": "object", "properties": {"approaches": {
+                "type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": self.config.max_branches,
+                "description": "One self-contained description per branch of the approach it pursues"}},
+                "required": ["approaches"]}
+
+        def execute(self, params, context=None):
+            return ToolOutput(output="Error: fork is not available in this rollout.", success=False)
+
+    return ForkTool
+
+
 def _kill_on_timeout_class():
     from mimoagent.environments.docker import DockerEnvironment
 
@@ -199,6 +255,8 @@ def agent_stats(agent) -> dict:
              "agent_harness_events": list(getattr(agent, "harness_events", []) or [])}
     if getattr(agent, "_online", False):  # online grading: the curve, the stuck point, whether the best was put back
         stats.update(agent_curve=agent.curve, agent_stuck=agent.stuck, agent_restored_best=agent.restored_best)
+    if getattr(agent, "fork_request", None):  # the fork tool's branch point (harness/solve.py runs the branches)
+        stats["agent_fork"] = agent.fork_request
     return stats
 
 
@@ -310,12 +368,17 @@ def make_budget_agent_class():
         # ends like the token budget (LimitsExceeded: graded as usual) instead of a ModelQueryError
         fit_context: bool = False
         fit_context_min: int = 1024
+        # fork tool (in `tools`): refused when the budget left would give a branch fewer output tokens than this
+        fork_min_branch: int = 4096
 
     class SolvedEarly(TerminatingException):
         """The answer file passes every hidden test (stop_on_pass)."""
 
     class Stuck(TerminatingException):
         """The rollout reached its stuck point (stop_on_stuck)."""
+
+    class ForkRequested(TerminatingException):
+        """The model called fork: the rollout ends here and harness/solve.py runs one branch per approach."""
 
     class BudgetMimocodeAgent(MimocodeAgent):
         """mimocode-agent with a cumulative output-token budget per rollout (+ optional harness-plus options)."""
@@ -336,6 +399,27 @@ def make_budget_agent_class():
             self.curve: list = []
             self.stuck: dict | None = None
             self.restored_best = False
+            self.fork_request: dict | None = None
+            if "fork" in self.tool_registry.list_tools():
+                self.add_action_interceptor(self._fork)
+
+        def _fork(self, action):
+            """The fork tool: check the call, record the branch point and end the rollout (ForkRequested)."""
+            if action.get("tool") != "fork":
+                return None
+            ap = (action.get("params") or {}).get("approaches")
+            k_max = int(getattr(self.tool_registry.get("fork").config, "max_branches", 3))
+            if self.fork_request is not None:
+                return {"output": "Error: you can fork only once.", "success": False}
+            if not (isinstance(ap, list) and 2 <= len(ap) <= k_max and all(isinstance(x, str) and x.strip() for x in ap)):
+                return {"output": f"Error: approaches must be a list of 2 to {k_max} non-empty strings.", "success": False}
+            if self.budget_left() // len(ap) < self.config.fork_min_branch:
+                return {"output": f"Error: {self.budget_left():,} output tokens are left, too few for {len(ap)} "
+                                  "branches; continue on your own.", "success": False}
+            self.fork_request = {"approaches": [x.strip() for x in ap], "turn": self._turns(), "tokens": self._used(),
+                                 "prefix_len": len(self.messages)}
+            self.mark(f"fork {len(ap)}")
+            raise ForkRequested(f"Forked into {len(ap)} branches; each continues from here.")
 
         def _used(self):
             return out_tokens(self.model) + self.config.prefix_output_tokens
@@ -689,6 +773,8 @@ def register() -> None:
     _patch_openai_reasoning_field()
     from mimoagent.agents import factory
     from mimoagent.environments.datasets import DATASET_REGISTRY
+    from mimoagent.tools.mimocode import MIMOCODE_TOOL_CLASSES
+    MIMOCODE_TOOL_CLASSES.setdefault("fork", make_fork_tool_class())
     DATASET_REGISTRY.setdefault(DATASET_TYPE, CPToolEnvironment)
     factory._AGENT_LOADERS.setdefault("budget-mimocode", make_budget_agent_class)
     factory._AGENT_LOADERS.setdefault("hpo-mimocode", make_hpo_agent_class)

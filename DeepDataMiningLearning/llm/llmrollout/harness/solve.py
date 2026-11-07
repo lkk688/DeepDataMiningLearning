@@ -97,6 +97,56 @@ def run_branch(instance, config, traj_dir, unit, overrides, parent_dir, parent_m
             **({"error": "reward error"} if r.get("infra") else {})}
 
 
+def run_fork(instance, config, traj_dir, unit, policy, msgs, extra, rec, spent):
+    """The branches of a fresh attempt that ended on a fork call: one continuation per approach, each in its own
+    sandbox with FORK_BRANCH_MSG as the fork tool's result, all at once, the budget left split evenly. Counted as if
+    run one after another in the model's order: the attempt's tokens run up to the first branch that passes."""
+    import branch, cptool_env
+    f = extra["agent_fork"]
+    P, k = rec["out_tokens"], len(f["approaches"])
+    each = min((policy.problem_budget - spent - P) // k, policy.attempt_budget - P)
+    rec["fork"] = {**f, "branch_budget": each}
+    if each < policy.min_attempt:
+        rec["fork"]["skipped"] = "too little budget left"
+        return rec
+    L = f["prefix_len"]
+    tail = []                                                # the tool results of the fork turn
+    for m in msgs[L:]:
+        if m["role"] != "tool":
+            break
+        tail.append(m)
+    ov = {**policy.agent_overrides(), "output_token_budget": P + each}   # the harness config's tools: no fork
+
+    def one(j):
+        others = "\n".join(f"- {x}" for i, x in enumerate(f["approaches"]) if i != j)
+        note = cptool_env.FORK_BRANCH_MSG.format(k=k, i=j + 1, approach=f["approaches"][j], others=others, budget=each)
+        prefix = msgs[:L] + [{**m, "content": note} if m.get("name") == "fork" else m for m in tail]
+        state = {"state_id": f"{unit}/b{j}", "kind": "fork", "instance": instance, "prefix": prefix,
+                 "prefix_output_tokens": P, "src": str(traj_dir / unit), "src_frac": extra.get("frac"),
+                 "src_resolved": False, "reset_context": False}
+        return branch.continue_one(state, j, config, save_dir=traj_dir / f"{unit}_b{j}", agent_overrides=ov)
+
+    with concurrent.futures.ThreadPoolExecutor(k) as ex:
+        kids = list(ex.map(one, range(k)))
+    if any(str(r.get("exit", "")).startswith("ModelQueryError") for r in kids) and not server_up():
+        _DOWN.set()
+        raise ServerDown(f"{unit}: model server down")
+    cum, first = P, None
+    for j, r in enumerate(kids):
+        cum += r.get("out_tokens") or 0
+        if r.get("reward") == 1.0:
+            first = j
+            break
+    rec.update(out_tokens=cum, solved=first is not None, exit=f"Fork - {'Pass' if first is not None else 'Fail'}",
+               fork_tokens_all=P + sum(r.get("out_tokens") or 0 for r in kids),
+               branches=[{"approach": f["approaches"][j], "solved": r.get("reward") == 1.0, "out_tokens": r.get("out_tokens"),
+                          "frac": r.get("frac"), "exit": r.get("exit"), "error": r.get("error"), "infra": r.get("infra")}
+                         for j, r in enumerate(kids)])
+    if all(r.get("error") or r.get("infra") for r in kids):
+        rec["error"] = "every branch failed to run"
+    return rec
+
+
 def solve_one(instance, policy, config, traj_dir, a, pm):
     iid, t0 = instance["instance_id"], time.time()
     pdir = traj_dir / iid
@@ -104,6 +154,8 @@ def solve_one(instance, policy, config, traj_dir, a, pm):
         pdir.rename(traj_dir / f"{iid}.partial-{int(time.time())}")
     attempts, kept = [], {}                                  # kept: attempt index -> (messages, extras) of stuck ones
     overrides = policy.agent_overrides()
+    if policy.fork_tool():                                   # fork: the model may split an attempt
+        overrides["tools"] = list(config["agent"]["tools"]) + [policy.fork_tool()]
     while True:
         if _DOWN.is_set():
             raise ServerDown(iid)
@@ -116,7 +168,9 @@ def solve_one(instance, policy, config, traj_dir, a, pm):
         try:
             if nxt["kind"] == "fresh":
                 rec, got = run_fresh(instance, config, traj_dir, unit, {**overrides, "output_token_budget": nxt["budget"]}, pm)
-                if got and rec.get("stuck"):
+                if got and got[1].get("agent_fork") and not rec.get("error"):
+                    rec = run_fork(instance, config, traj_dir, unit, policy, got[0], got[1], rec, spent)
+                elif got and rec.get("stuck"):
                     kept[i] = got
             else:
                 msgs, extra = kept[nxt["parent"]]
@@ -127,6 +181,8 @@ def solve_one(instance, policy, config, traj_dir, a, pm):
         rec.update(problem=iid, attempt=i, kind=nxt["kind"], parent=nxt.get("parent"), budget=nxt["budget"],
                    spent_before=spent, dir=unit, seconds=round(time.time() - t1, 1))
         rec.setdefault("solved", False)
+        if rec.get("branches"):                              # a fresh attempt that forked (fork policy)
+            rec["kind"] = "fork"
         if str(rec.get("exit", "")).startswith("ModelQueryError") and not server_up():
             _DOWN.set()
             raise ServerDown(f"{iid} attempt {i}: model server down")

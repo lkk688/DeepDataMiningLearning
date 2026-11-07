@@ -118,6 +118,21 @@ def solve_section(out: Path, labels: list, cfgs: dict) -> list:
                      f"{statistics.mean(a.get('out_tokens') or 0 for a in v):,.0f} | {sum(bool(a.get('error')) for a in v)} | "
                      + ", ".join(f"{k} {c}" for k, c in ex.most_common()) + " |")
     L.append("")
+    forks = {l: [a for a in jsonl(out / f"attempts_{l}.jsonl") if a.get("fork")] for l in labels}
+    if any(forks.values()):
+        L += ["Fork calls (policy fork): attempts in which the model forked, when (turn, output tokens), into how many "
+              "branches, and how the branches did.", "",
+              "| variant | forks / attempts | turn (median) | tokens at fork (median) | branches | branches solved | "
+              "forks solved |", "|---|---|---|---|---|---|---|"]
+        for l, fs in forks.items():
+            if not fs:
+                continue
+            n_att = len(jsonl(out / f"attempts_{l}.jsonl"))
+            br = [b for a in fs for b in a.get("branches") or []]
+            L.append(f"| {l} | {len(fs)} / {n_att} | {statistics.median(a['fork']['turn'] for a in fs):.0f} | "
+                     f"{statistics.median(a['fork']['tokens'] for a in fs):,.0f} | {len(br)} | "
+                     f"{sum(bool(b.get('solved')) for b in br)} | {sum(bool(a.get('solved')) for a in fs)} |")
+        L.append("")
     tr = [f"`{walls[l]['traj_dir']}`" for l in labels if l in walls]
     if tr:
         L += ["Trajectories (every attempt, every message): " + ", ".join(tr), ""]

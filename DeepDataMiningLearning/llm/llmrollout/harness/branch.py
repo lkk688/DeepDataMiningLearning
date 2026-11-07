@@ -28,7 +28,8 @@ chat template renders them). The continuation is graded on all hidden tests like
           --kinds: state kinds to keep (stop states rescued 0 of 304 in an earlier search, so trunc,error; or stuck)
           --limit: keep the first N states (in order of the run dirs and instances)
   run     --states states.jsonl --out results.jsonl -m 4 -w 48 [-c configs/cptool-api.yaml]
-          appends one line per continuation; states already in --out are skipped (resumable)
+          appends one line per continuation; states already in --out are skipped (resumable). A state with
+          budget_new (value_states.py: the branch-point value map) continues for that many output tokens instead
 """
 import argparse, concurrent.futures, copy, glob, json, os, re, sys, threading, time, traceback
 from collections import Counter
@@ -213,6 +214,8 @@ def continue_one(state, k, config, out_path=None, save_dir=None, agent_overrides
         replay_fail = 0
         for m in prefix:  # rebuild /work and the tool state
             for call in (m.get("tool_calls") or []) if m["role"] == "assistant" else []:
+                if (call.get("function") or {}).get("name") == "fork":
+                    continue  # the branch point itself (solve.py fork policy): nothing to rebuild
                 try:
                     agent.execute_action(agent._parse_tool_call(call))
                 except Exception:
@@ -280,11 +283,14 @@ def cmd_run(a):
             r = json.loads(l)
             if "error" not in r:
                 done[r["state_id"]] += 1
-    jobs = [(s, k) for s in states for k in range(done[s["state_id"]], a.m)]
+    jobs = [(s, k) for s in states for k in range(done[s["state_id"]], s.get("m", a.m))]  # a state's own m first
     print(f"{len(states)} states x {a.m}: {len(jobs)} continuations to run", flush=True)
     ok = Counter()
     with concurrent.futures.ThreadPoolExecutor(a.w) as ex:
-        for i, rec in enumerate(ex.map(lambda j: continue_one(j[0], j[1], config, a.out), jobs)):
+        # a state's budget_new (value_states.py): its continuations get prefix + budget_new output tokens
+        run = lambda j: continue_one(j[0], j[1], config, a.out, agent_overrides={  # noqa: E731
+            "output_token_budget": j[0]["prefix_output_tokens"] + j[0]["budget_new"]} if "budget_new" in j[0] else None)
+        for i, rec in enumerate(ex.map(run, jobs)):
             ok["error" if "error" in rec else ("solved" if rec.get("reward") == 1.0 else "failed")] += 1
             if (i + 1) % 50 == 0:
                 print(f"{i + 1}/{len(jobs)} {dict(ok)}", flush=True)

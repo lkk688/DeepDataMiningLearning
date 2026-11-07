@@ -11,6 +11,7 @@ of the run; these scripts are the follow-up questions asked of it.
 | `branch_methods.py` | From a stuck rollout, which is best: the full history (`stuck`), the history cut back to the best version (`peak`), or the best file in a fresh conversation (`fresh_file`)? | states + branch records (`configs/flashnext_branch_methods.yaml`) |
 | `fresh_vs_branch.py` | After a stuck rollout's own continuation failed, which is better: branching again or a fresh rollout? | states, branch records, fresh agent runs on the same problems |
 | `stuck_policy.py` | What should a policy do at a stuck point (restart now, k branches then restart, branches only)? Offline simulation at equal budget, with bootstrap intervals | the same inputs as `fresh_vs_branch.py` |
+| `value_map.py` | Where in a rollout is a branch worth its tokens? Solve rate, gain over a fresh rollout, and sibling disagreement per event (commit, first test, first error, rewrite, peak, stuck; t16k as the control) | `harness/value_states.py` states + their continuations (`configs/flashnext_value_map.yaml`) |
 | `turn_features.py` | Per-turn features (tokens, context, grade so far, errors) of finished rollouts, labelled with whether the rollout still solves | online-graded run, `harness/snapshot.py` curves |
 | `value_model.py` | Can a learned estimator tell a good trajectory from a bad one? Leave-problem-out AUC, plus a prune-and-restart simulation | `turn_features.py` output |
 | `value_ckpt.py` | The same estimator evaluated at fixed token checkpoints, one row per rollout | `turn_features.py` output |

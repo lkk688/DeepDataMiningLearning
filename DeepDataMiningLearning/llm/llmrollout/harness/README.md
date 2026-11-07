@@ -31,8 +31,9 @@ answer can be checked by a program (see [Adding a task](#adding-a-task)).
 | container pool | `../graders/judge_pool.py` | Long-lived judge containers (`Pool`, `dexec`), labelled per run. `cp_ioi.py` is the IOI grader. |
 | judge service | `../graders/judge_server.py` | The graders behind HTTP `/grade`, for RL training where each rollout runs in its own process (grader `cp_remote`). |
 | reward for verl | `../graders/cp_reward.py` | verl `compute_score` that calls the judge service (single-turn RL; binary or partial credit). |
-| rollout policies | `harness/policies.py`, `harness/solve.py` | How a problem's token budget is spent across attempts (fresh rollouts, branches from a stuck state); `solve.py` runs a dataset under one policy and saves every attempt's trajectory. |
+| rollout policies | `harness/policies.py`, `harness/solve.py` | How a problem's token budget is spent across attempts (fresh rollouts, branches from a stuck state, or branches where the model calls the `fork` tool); `solve.py` runs a dataset under one policy and saves every attempt's trajectory. |
 | branches | `harness/branch.py` | Continuations from saved states of earlier rollouts (failure states, stuck points), replayed in a fresh sandbox. |
+| value map states | `harness/value_states.py` | Cuts finished rollouts at events a runtime policy can see (commit, first test, first error, rewrite, peak, stuck; t16k as the control) for `branch.py run`; `analysis/value_map.py` reads the result. |
 | harness configs | `harness/configs/cptool-api.yaml`, `cptool-verl.yaml` | Agent limits, tools, sandbox limits, model endpoint: for an API server and for verl training. |
 | images | `harness/docker/Dockerfile.py-judge`, `Dockerfile.cpp-judge` | `agentrl/py-judge:0`: Python 3.12 + g++ + numpy, the sandbox and the Python judge. `agentrl/cpp-judge:0`: g++ 11 for C++ (IOI) grading. |
 | data prep | `harness/prep_stdio.py` | Downloads and normalizes problem sets (NeMo competitive coding, LiveCodeBench, LCB-Pro) into one layout. |

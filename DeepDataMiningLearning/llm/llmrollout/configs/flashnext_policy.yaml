@@ -6,11 +6,14 @@
 #   rerun             fresh rollouts; a stuck rollout goes on to its end (= one probe branch, then restart)
 #   restart_at_stuck  a rollout ends at its stuck point and the budget goes to a new rollout
 #   branch_at_stuck   as rerun, plus `branches` more continuations from a failed rollout's stuck state
+#   fork              as rerun, plus a fork tool: the model splits an attempt into 2-3 branches, one per approach it
+#                     names, where it decides (added after the first three ran; run.py skips finished variants)
 # The offline simulation from the branch-method screen (analysis/stuck_policy.py, 24 stuck states) predicted
 # rerun > restart_at_stuck at 32K after the stuck point (+0.19) and branch_at_stuck ~ rerun.
 #   python -m llmrollout -c llmrollout/configs/flashnext_policy.yaml --site llmrollout/configs/sites/h200_shared.yaml \
 #       server.gpu=6 solve.rows=$PWD/medium78.jsonl
 #   smoke test: name=flashnext_policy_smoke solve.limit=3 solve.workers=3 policy.problem_budget=40000 ...
+#   one variant: ... --only fork      (--only last: it takes every word after it)
 # REPORT.md in the output folder is written after every variant.
 defaults: [base.yaml]
 name: flashnext_policy
@@ -38,3 +41,4 @@ variants:
   - {label: rerun, policy: {name: rerun}}
   - {label: restart_at_stuck, policy: {name: restart_at_stuck}}
   - {label: branch_at_stuck, policy: {name: branch_at_stuck, branches: 1}}
+  - {label: fork, policy: {name: fork, fork_max: 3}}

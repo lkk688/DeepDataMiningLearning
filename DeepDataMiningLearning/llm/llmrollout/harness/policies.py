@@ -14,6 +14,11 @@ not improved for stuck_turns turns (cptool_env BudgetConfig.stuck_*).
                       new rollout.
     branch_at_stuck   as rerun, but when a rollout that got stuck fails, `branches` more continuations are run from its
                       stuck state (one after another) before the next fresh rollout.
+    fork              as rerun, but the agent has a fork tool (cptool_env FORK_TOOL_TEXT): the model decides when to
+                      split its attempt into 2..fork_max branches, one per approach it names. The attempt ends at the
+                      call; solve.py continues it once per approach (each branch told its approach, in its own sandbox,
+                      no further forks), the budget left split evenly. The branches run at the same time but are counted
+                      as if run one after another in the model's order, so P(solved within T) stays exact.
 
 A budget is checked before each model call, and one call may generate up to max_tokens (8,192), so an attempt can
 end a few thousand tokens past its budget. The report counts the tokens actually generated, so P(solved within T)
@@ -25,7 +30,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 
-POLICIES = ("rerun", "restart_at_stuck", "branch_at_stuck")
+POLICIES = ("rerun", "restart_at_stuck", "branch_at_stuck", "fork")
 
 
 @dataclass
@@ -39,6 +44,8 @@ class Policy:
     stuck_after_tokens: int = 24576
     stuck_lo: float = 0.5
     stuck_turns: int = 3
+    fork_max: int = 3                  # fork: most branches per call
+    fork_min_branch: int = 4096        # fork: refused when a branch would get fewer output tokens
 
     def __post_init__(self):
         if self.name not in POLICIES:
@@ -46,8 +53,15 @@ class Policy:
 
     def agent_overrides(self) -> dict:
         """Agent config of every attempt under this policy (on top of the harness config)."""
-        return {"stuck_after_tokens": self.stuck_after_tokens, "stuck_lo": self.stuck_lo,
-                "stuck_turns": self.stuck_turns, "stop_on_stuck": self.name == "restart_at_stuck"}
+        ov = {"stuck_after_tokens": self.stuck_after_tokens, "stuck_lo": self.stuck_lo,
+              "stuck_turns": self.stuck_turns, "stop_on_stuck": self.name == "restart_at_stuck"}
+        if self.name == "fork":
+            ov["fork_min_branch"] = self.fork_min_branch
+        return ov
+
+    def fork_tool(self) -> dict | None:
+        """The tool spec added to the harness config's tools under the fork policy."""
+        return {"tool": "fork", "config": {"max_branches": self.fork_max}} if self.name == "fork" else None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -88,6 +102,8 @@ def _selftest():
     assert next_attempt(p, [{"kind": "fresh", "solved": True, "out_tokens": 9000, "stuck": None}]) is None
     assert Policy(name="restart_at_stuck").agent_overrides()["stop_on_stuck"] is True
     assert Policy().agent_overrides()["stop_on_stuck"] is False
+    assert Policy(name="fork").fork_tool() == {"tool": "fork", "config": {"max_branches": 3}} and Policy().fork_tool() is None
+    assert next_attempt(Policy(name="fork"), []) == {"kind": "fresh", "budget": 65536}
     print("policies: ok")
 
 

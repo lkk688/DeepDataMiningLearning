@@ -1,0 +1,30 @@
+# Branch-point value map: where in a rollout is a branch worth its tokens? States are cut from the first attempt of
+# every problem in the policy run (configs/flashnext_policy.yaml: rerun and branch_at_stuck, 156 rollouts on the 78
+# medium problems) at events a runtime policy can see (harness/value_states.py): start (the baseline), t16k (an
+# arbitrary point, the control), commit (before the first write of the answer), first_test, first_error, rewrite (before
+# a later whole rewrite), peak (when the grade first drops: back to the best turn) and stuck. Each state gets its own m
+# continuations of 32,768 new output tokens with online grading (stop on pass); the source rollout's own continuation
+# is one more sample. analysis/value_map.py: solve rate per state, its gain over a fresh rollout of the same problem,
+# how often a state's continuations disagree (a nonzero advantage for a tree rollout), and tokens per solve.
+#   cd $MIMOAGENT && uv run --no-sync --with tokenizers python <llmrollout>/harness/value_states.py \
+#       <policy out>/traj_rerun <policy out>/traj_branch_at_stuck --rows medium78.jsonl \
+#       --tokenizer <model>/tokenizer.json --m 2 --m-start 1 --control-per-problem 1 --out states.jsonl
+#   python -m llmrollout -c llmrollout/configs/flashnext_value_map.yaml --site llmrollout/configs/sites/h200_shared.yaml \
+#       server.gpu=6 branch.states=$PWD/states.jsonl
+defaults: [base.yaml]
+name: flashnext_value_map
+workloads: [branch]
+server:
+  mtp: 0
+  context_len: 131072
+  max_running: 64
+  mem_fraction: 0.92
+  schedule_policy: lpm
+patch: {branch_slots: true, episode_ttl_s: 30}
+branch:
+  m: 2                                             # a state's own m (value_states.py) comes first
+  workers: 32
+  harness_config: harness/configs/cptool-online.yaml
+grader: {name: cp_stdio, judges: 16, mode: per_test}
+variants:
+  - {label: valuemap}

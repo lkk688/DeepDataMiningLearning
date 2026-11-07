@@ -198,7 +198,7 @@ class GraderSpec:
 @dataclass
 class PolicySpec:
     # harness/policies.py, for workload solve: how a problem's token budget is spent across attempts
-    name: str = "rerun"                               # rerun | restart_at_stuck | branch_at_stuck
+    name: str = "rerun"                               # rerun | restart_at_stuck | branch_at_stuck | fork
     problem_budget: int = 131072                      # output tokens per problem, all attempts together
     attempt_budget: int = 65536                       # output tokens per rollout (a branch: prefix + continuation)
     min_attempt: int = 4096                           # no new attempt with less budget left
@@ -207,6 +207,8 @@ class PolicySpec:
     stuck_after_tokens: int = 24576                   # a stuck point: past this many output tokens, ...
     stuck_lo: float = 0.5                             # ... the best version passes a fraction in [stuck_lo, 1) ...
     stuck_turns: int = 3                              # ... and has not improved for this many turns
+    fork_max: int = 3                                 # fork: the model's fork tool splits an attempt into 2..fork_max
+    fork_min_branch: int = 4096                       # fork: refused when a branch would get fewer output tokens
 
 
 @dataclass
