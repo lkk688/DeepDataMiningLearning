@@ -42,3 +42,4 @@ variants:
   - {label: restart_at_stuck, policy: {name: restart_at_stuck}}
   - {label: branch_at_stuck, policy: {name: branch_at_stuck, branches: 1}}
   - {label: fork, policy: {name: fork, fork_max: 3}}
+  - {label: fork_hint, policy: {name: fork, fork_max: 3, fork_hint: true}}

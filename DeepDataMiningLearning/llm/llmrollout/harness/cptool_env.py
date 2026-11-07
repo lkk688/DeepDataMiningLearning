@@ -112,6 +112,11 @@ fork once, and branches cannot fork.
 
 Describe each approach so that a branch can follow it on its own: the key idea, the algorithm and its complexity, and \
 how to implement and test it."""
+# fork_hint (policies.py): appended to the task, since without it Flash-Next weighs its options inside its reasoning
+# and never called fork (smoke test 2026-11-07: 0 calls in 9 attempts)
+FORK_HINT = ("You also have a fork tool. When you see two or three genuinely different approaches and cannot tell which "
+             "one is right, call fork with them instead of picking one: each approach gets its own branch, and the task "
+             "is solved if any branch solves it.")
 FORK_BRANCH_MSG = ("Forked into {k} branches. You are branch {i} of {k}. Pursue this approach:\n{approach}\n\n"
                    "The other branches pursue:\n{others}\n\nStay with your approach: implement it in /work/solution.py "
                    "and test it. You have about {budget:,} output tokens.")

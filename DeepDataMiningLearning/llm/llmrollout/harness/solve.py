@@ -149,6 +149,9 @@ def run_fork(instance, config, traj_dir, unit, policy, msgs, extra, rec, spent):
 
 def solve_one(instance, policy, config, traj_dir, a, pm):
     iid, t0 = instance["instance_id"], time.time()
+    if policy.fork_hint:                                     # the task says when to fork (branches inherit it)
+        import cptool_env
+        instance = {**instance, "problem_statement": instance["problem_statement"] + "\n\n" + cptool_env.FORK_HINT}
     pdir = traj_dir / iid
     if pdir.exists():  # an unfinished earlier run of this problem
         pdir.rename(traj_dir / f"{iid}.partial-{int(time.time())}")

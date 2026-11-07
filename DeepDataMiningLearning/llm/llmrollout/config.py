@@ -209,6 +209,7 @@ class PolicySpec:
     stuck_turns: int = 3                              # ... and has not improved for this many turns
     fork_max: int = 3                                 # fork: the model's fork tool splits an attempt into 2..fork_max
     fork_min_branch: int = 4096                       # fork: refused when a branch would get fewer output tokens
+    fork_hint: bool = False                           # fork: also say in the task when to fork (cptool_env.FORK_HINT)
 
 
 @dataclass

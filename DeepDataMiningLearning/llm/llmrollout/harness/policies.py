@@ -19,6 +19,7 @@ not improved for stuck_turns turns (cptool_env BudgetConfig.stuck_*).
                       call; solve.py continues it once per approach (each branch told its approach, in its own sandbox,
                       no further forks), the budget left split evenly. The branches run at the same time but are counted
                       as if run one after another in the model's order, so P(solved within T) stays exact.
+                      fork_hint adds a sentence to the task on when to fork.
 
 A budget is checked before each model call, and one call may generate up to max_tokens (8,192), so an attempt can
 end a few thousand tokens past its budget. The report counts the tokens actually generated, so P(solved within T)
@@ -46,6 +47,7 @@ class Policy:
     stuck_turns: int = 3
     fork_max: int = 3                  # fork: most branches per call
     fork_min_branch: int = 4096        # fork: refused when a branch would get fewer output tokens
+    fork_hint: bool = False            # fork: also tell the model in the task when to fork (cptool_env.FORK_HINT)
 
     def __post_init__(self):
         if self.name not in POLICIES:
