@@ -15,13 +15,15 @@ Output:
                stuck, seconds, error
   --problems   one line per problem: solved, tokens_to_solve, spent, attempts, kinds (the report reads these)
 A problem already in --problems is skipped, so a run resumes; an unfinished problem starts again (its partial
-attempts are moved aside to <instance>.partial-<time>).
+attempts are moved aside to <instance>.partial-<time> and dropped from --attempts). An attempt that ends on a failed model query while the server
+no longer answers /health stops the run (exit code 3) instead of being scored: no problem row is written for the
+problems in flight, so a rerun after a server crash redoes them.
 
   cd $MIMOAGENT && uv run --no-sync python <llmrollout>/harness/solve.py --rows rows.jsonl -c cptool-online.yaml \
       --policy '{"name": "branch_at_stuck", "problem_budget": 131072}' --traj-dir out/traj --attempts a.jsonl \
       --problems p.jsonl -w 32
 """
-import argparse, concurrent.futures, copy, json, os, sys, threading, time, traceback
+import argparse, concurrent.futures, copy, json, os, sys, threading, time, traceback, urllib.request
 from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -29,6 +31,26 @@ sys.path.insert(0, HERE)
 from policies import Policy, next_attempt  # noqa: E402
 
 _LOCK = threading.Lock()
+_DOWN = threading.Event()                                    # the model server stopped answering
+
+
+class ServerDown(RuntimeError):
+    pass
+
+
+def server_up(tries=3, wait_s=10) -> bool:
+    """Whether the model server ($OPENAI_BASE_URL without /v1) answers /health."""
+    url = os.environ.get("OPENAI_BASE_URL", "").rstrip("/").removesuffix("/v1") + "/health"
+    for i in range(tries):
+        try:
+            with urllib.request.urlopen(url, timeout=10) as r:
+                if r.status == 200:
+                    return True
+        except Exception:  # noqa: BLE001 - down or refusing
+            pass
+        if i + 1 < tries:
+            time.sleep(wait_s)
+    return False
 
 
 def append(path, row):
@@ -83,6 +105,8 @@ def solve_one(instance, policy, config, traj_dir, a, pm):
     attempts, kept = [], {}                                  # kept: attempt index -> (messages, extras) of stuck ones
     overrides = policy.agent_overrides()
     while True:
+        if _DOWN.is_set():
+            raise ServerDown(iid)
         nxt = next_attempt(policy, attempts)
         if nxt is None:
             break
@@ -103,6 +127,9 @@ def solve_one(instance, policy, config, traj_dir, a, pm):
         rec.update(problem=iid, attempt=i, kind=nxt["kind"], parent=nxt.get("parent"), budget=nxt["budget"],
                    spent_before=spent, dir=unit, seconds=round(time.time() - t1, 1))
         rec.setdefault("solved", False)
+        if str(rec.get("exit", "")).startswith("ModelQueryError") and not server_up():
+            _DOWN.set()
+            raise ServerDown(f"{iid} attempt {i}: model server down")
         attempts.append(rec)
         append(a.attempts, rec)
     cum, to_solve = 0, None
@@ -143,18 +170,30 @@ def main():
     rows = [json.loads(l) for l in open(a.rows)][: a.limit or None]
     done = {json.loads(l)["problem"] for l in open(a.problems)} if os.path.exists(a.problems) else set()
     todo = [r for r in rows if r["instance_id"] not in done]
+    if os.path.exists(a.attempts):                           # attempts of unfinished problems are redone
+        keep = [l for l in open(a.attempts) if json.loads(l)["problem"] in done]
+        Path(a.attempts).write_text("".join(keep))
     print(f"policy {policy.to_dict()}\n{len(rows)} problems, {len(done)} done, {len(todo)} to solve, -w {a.w}", flush=True)
     pm = RunBatchProgressManager(len(todo) * policy.max_attempts)
     n, solved = 0, 0
     with concurrent.futures.ThreadPoolExecutor(a.w) as ex:
         futs = [ex.submit(solve_one, r, policy, config, traj_dir, a, pm) for r in todo]
         for f in concurrent.futures.as_completed(futs):
-            row = f.result()
+            try:
+                row = f.result()
+            except ServerDown as e:
+                print(f"{time.strftime('%H:%M:%S')} {e}: stopping", flush=True)
+                _DOWN.set()
+                ex.shutdown(wait=True, cancel_futures=True)
+                break
             n += 1; solved += row["solved"]
             print(f"{time.strftime('%H:%M:%S')} {n}/{len(todo)} {row['problem']} solved={row['solved']} "
                   f"tokens={row['tokens_to_solve'] or row['spent']} attempts={row['kinds']}  ({solved} solved)", flush=True)
-    print("LLMROLLOUT_SOLVE_DONE", {"problems": n, "solved": solved}, flush=True)
     cptool_env.graders.close_all()
+    if _DOWN.is_set():
+        print("LLMROLLOUT_SOLVE_SERVER_DOWN", {"problems": n, "solved": solved}, flush=True)
+        sys.exit(3)
+    print("LLMROLLOUT_SOLVE_DONE", {"problems": n, "solved": solved}, flush=True)
 
 
 if __name__ == "__main__":

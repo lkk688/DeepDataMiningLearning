@@ -16,8 +16,9 @@ flag is set. Unset, SGLang behaves exactly as shipped.
    SGLANG_EPISODE_KV_MAX_PCT of the KV pool and half the Mamba slots; released oldest first, and whenever fewer than
    SGLANG_EPISODE_KV_MIN_RUNNING requests run and the next request does not fit, so retention may delay admission
    but never starves the GPU; and whenever a state slot cannot be allocated otherwise (a retained prefix pins its
-   checkpoint, so eviction alone can find nothing). Use it with --schedule-policy lpm, so returning episodes are
-   admitted first.
+   checkpoint, so eviction alone can find nothing), including the copy of a matched checkpoint into a request's own
+   slot (without it, a burst of new requests hitting cached prefixes crashed the scheduler: "Can not alloc mamba
+   cache"). Use it with --schedule-policy lpm, so returning episodes are admitted first.
 
 Run it with the python of the environment to patch:
   $SGLANG_VENV/bin/python -I apply.py [--revert]      # edits sglang in place; originals kept as *.orig
@@ -126,6 +127,19 @@ EDITS = {
         "    req.lock = None\n"
         "    _release_overallocated_kv_indices(\n")],
     "mem_cache/unified_cache/components/mamba.py": [(
+        "                self.cache.evict_for_alloc(EvictParams(num_tokens=0, mamba_num=1))\n"
+        "                dst_index = self.cache.req_to_token_pool.mamba_allocator.alloc(1)\n"
+        "                self.cache.dec_lock_ref(\n",
+        "                self.cache.evict_for_alloc(EvictParams(num_tokens=0, mamba_num=1))\n"
+        "                dst_index = self.cache.req_to_token_pool.mamba_allocator.alloc(1)\n"
+        "                # Episode KV retention (agentrl patch): the copy-on-write of a matched checkpoint\n"
+        "                # needs a slot too; give back retained prefixes, oldest first, before failing.\n"
+        "                from sglang.srt.mem_cache.common import episode_kv_release_one\n"
+        "\n"
+        "                while dst_index is None and episode_kv_release_one(self.cache):\n"
+        "                    self.cache.evict_for_alloc(EvictParams(num_tokens=0, mamba_num=1))\n"
+        "                    dst_index = self.cache.req_to_token_pool.mamba_allocator.alloc(1)\n"
+        "                self.cache.dec_lock_ref(\n"), (
         "            self.cache.evict_for_alloc(EvictParams(num_tokens=0, mamba_num=1))\n"
         "            slot = self.cache.req_to_token_pool.mamba_allocator.alloc(1)\n"
         "            assert slot is not None, \"Can not alloc mamba cache\"\n"
