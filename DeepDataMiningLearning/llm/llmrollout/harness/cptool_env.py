@@ -312,20 +312,24 @@ REVIEW_MSG = ("Before you finish, review your work against the original task. {f
               "verified, reply with a short final message and no tool call.")  # Step-Code completion review
 # Side calls (write_notes, trunc_summary): one extra model call on the conversation so far plus a short request, with
 # the rollout's own tools and settings, so its prompt is the rollout's cached prefix and only the request is prefilled.
-# Its reply never enters the conversation as a turn; its tokens count as the rollout's.
+# Its reply never enters the conversation as a turn; its tokens count as the rollout's. It does not think: the request
+# ends with an assistant turn whose thinking is already closed (SIDE_NO_THINK, sent with continue_final_message), the
+# same text the chat template writes for enable_thinking=false. enable_thinking=false itself would also drop the
+# reasoning instructions from the system prompt, and the prompt would no longer match the cached prefix.
+SIDE_NO_THINK = "\n</think>\n\n"
 NOTES_PROMPT = ("This attempt is over: /work/solution.py did not pass every hidden test. A new attempt will start from "
                 "scratch and will see only the notes you write now, not this conversation. Write notes for it, at most "
                 "200 words: the approach you used, why it failed or what you could not resolve (wrong answers, "
-                "counterexamples, time limits), and what the next attempt should do differently. Keep your thinking "
-                "short and write the notes as your reply.")
+                "counterexamples, time limits), and what the next attempt should do differently. Write the notes as "
+                "your reply.")
 NOTES_HEAD = "Notes from your earlier attempts at this problem (each of them failed):"
 TRUNC_SUMMARY_PROMPT = ("Your previous response was cut off at the length limit. Summarize the reasoning of that response "
                         "for yourself, at most 300 words: the key observations and facts you established, the approach "
                         "you are converging on, and what remains to check or decide. It will replace that response in "
-                        "the conversation. Keep your thinking short and write the summary as your reply.")
+                        "the conversation. Write the summary as your reply.")
 TRUNC_SUMMARY_HEAD = "[Summary of my reasoning in this turn, written after it was cut off at the length limit]"
-TRUNC_CONTINUE_MSG = ("Your previous response was cut off at the length limit; its reasoning is summarized above. Continue "
-                      "from that summary.")
+TRUNC_CONTINUE_MSG = ("Your previous response was cut off at the length limit; its reasoning is summarized above. Think "
+                      "more concisely: write /work/solution.py now, test it, and refine it if needed.")
 
 # budget_pivot (policies.py budget variants): BATS's PIVOT rule, appended to every readout
 BUDGET_PIVOT = (" If your current approach is not converging (the same tests keep failing, or the idea is too slow for "
@@ -408,6 +412,10 @@ def make_budget_agent_class():
         # (TRUNC_SUMMARY_PROMPT), instead of keeping the whole cut-off turn in the context
         trunc_summary: bool = False
         side_max_tokens: int = 4096                   # output tokens of one side call (notes, summary)
+        side_think: bool = False                      # true: side calls may think first (smoke test: up to 4,096 tokens)
+        # trunc_summary only once the context is this long (prompt + output of the cut-off call); below it the cut-off
+        # turn stays whole (smoke test 2026-11-08: summarizing from 14K on cost 16% of the tokens and lost detail)
+        trunc_summary_min_context: int = 49152
 
     class SolvedEarly(TerminatingException):
         """The answer file passes every hidden test (stop_on_pass)."""
@@ -586,9 +594,13 @@ def make_budget_agent_class():
             st = getattr(self.model, "token_stats", None)
             snap = lambda: (st.input_tokens, st.output_tokens, st.cache_read_tokens) if st else (0, 0, 0)  # noqa: E731
             b = snap()
+            msgs = self.messages + [{"role": "user", "content": prompt}]
+            kw = {**self.get_model_query_kwargs(), "max_tokens": self.config.side_max_tokens}
+            if not self.config.side_think:
+                msgs.append({"role": "assistant", "content": SIDE_NO_THINK})
+                kw["continue_final_message"] = True
             try:
-                kw = {**self.get_model_query_kwargs(), "max_tokens": self.config.side_max_tokens}
-                r = self.model.query(self.messages + [{"role": "user", "content": prompt}], **kw)
+                r = self.model.query(msgs, **kw)
             except Exception as e:  # noqa: BLE001 - a side call never ends the rollout
                 self.mark(f"{tag} failed: {type(e).__name__}")
                 return ""
@@ -596,12 +608,17 @@ def make_budget_agent_class():
             self.side_calls.append({"tag": tag, "turn": self._turns(), "prompt_tokens": a[0] - b[0],
                                     "cached_tokens": a[2] - b[2], "output_tokens": a[1] - b[1]})
             text = (r.get("content") or "").strip()
-            if not text:  # cut off while thinking: the end of the reasoning is the best summary there is
+            if not text and not self.config.side_think:  # the reasoning parser may file the whole reply as reasoning
+                text = (r.get("reasoning_content") or "").replace("</think>", "").strip()
+            elif not text:  # cut off while thinking: the end of the reasoning is the best summary there is
                 text = (r.get("reasoning_content") or "").strip()[-2000:]
             return text
 
         def _compress_truncated_turn(self) -> bool:
-            """trunc_summary: replace the cut-off turn's reasoning with its summary and ask to continue."""
+            """trunc_summary: replace the cut-off turn's reasoning with its summary and ask to continue, once the
+            context has reached trunc_summary_min_context."""
+            if getattr(self, "_last_context", 0) < self.config.trunc_summary_min_context:
+                return False
             summary = self._side_query(TRUNC_SUMMARY_PROMPT, "trunc_summary")
             if not summary:
                 return False
@@ -619,6 +636,8 @@ def make_budget_agent_class():
                 raise Stuck("The rollout is stuck (no progress on the hidden tests); it ends here.")
             budget = self.config.output_token_budget
             before = out_tokens(self.model)
+            st = getattr(self.model, "token_stats", None)
+            in_before = st.input_tokens if st is not None else 0
             if before + self.config.prefix_output_tokens >= budget:
                 raise LimitsExceeded(f"output token budget {budget} reached")
             c = self.config
@@ -638,6 +657,8 @@ def make_budget_agent_class():
             else:
                 out = self._query_fit()
             self._last_out = out_tokens(self.model) - before
+            # this call's prompt + output: the context the next call starts from (trunc_summary's threshold)
+            self._last_context = ((st.input_tokens if st is not None else 0) - in_before) + self._last_out
             return out
 
         def get_model_query_kwargs(self) -> dict:

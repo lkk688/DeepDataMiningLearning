@@ -25,8 +25,9 @@ budget_readout tells it what remains at those fractions (after a tool call or a 
 budget_pivot adds BATS's rule to each readout: switch approach while budget remains instead of patching.
 Memory: restart_notes has a failed attempt write notes for the next one (what it tried, why it failed) and puts all
 notes so far in every later attempt's task; trunc_summary replaces a turn cut off at max_tokens by a summary of its
-reasoning. Both are side calls on the rollout's own conversation (cptool_env._side_query), so the server answers
-them from the cached prefix; their tokens count as the attempt's.
+reasoning once the context passes 48K tokens (cptool_env BudgetConfig.trunc_summary_min_context), keeping the usual
+"write the solution now" nudge. Both are side calls on the rollout's own conversation (cptool_env._side_query), so
+the server answers them from the cached prefix, and they do not think; their tokens count as the attempt's.
 
 A budget is checked before each model call, and one call may generate up to max_tokens (8,192), so an attempt can
 end a few thousand tokens past its budget. The report counts the tokens actually generated, so P(solved within T)
