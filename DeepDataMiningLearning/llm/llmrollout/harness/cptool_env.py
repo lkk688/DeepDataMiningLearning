@@ -307,6 +307,12 @@ REVIEW_MSG = ("Before you finish, review your work against the original task. {f
               "boundary cases (smallest and largest inputs, empty or equal values) and the time limit. If you changed "
               "/work/solution.py after your last test, run it again. If something is wrong, fix it; if everything is "
               "verified, reply with a short final message and no tool call.")  # Step-Code completion review
+# budget_pivot (policies.py budget variants): BATS's PIVOT rule, appended to every readout
+BUDGET_PIVOT = (" If your current approach is not converging (the same tests keep failing, or the idea is too slow for "
+                "the limits), switch to a different approach while you still have budget, rather than patching this one.")
+# budget_hint: the attempt's budget, said in the task (the model never saw it before)
+BUDGET_HINT = ("Budget: you have {budget:,} output tokens for this attempt, thinking included. When they are used up the "
+               "attempt ends and /work/solution.py is graded as it stands.{readout}")
 BUDGET_MSG = ("[Budget] {used:,} of {budget:,} output tokens used; {left:,} remain. Keep /work/solution.py up to date "
               "with your best working version.")  # Step-Code goal-mode token readout
 
@@ -351,6 +357,7 @@ def make_budget_agent_class():
         repeat_reminder_thresholds: list = _field(default_factory=list)  # DeepSeek: e.g. [3, 5, 8]
         completion_review: int = 0                    # Step-Code: review prompts before an Idle stop
         budget_readout: list = _field(default_factory=list)  # Step-Code goal mode: e.g. [0.5, 0.75, 0.9]
+        budget_pivot: bool = False                    # BATS: each readout also says when to switch approach
         # --- context options (P4 harness screen; off = the full history, as the model was trained) ---
         history_window: int = 0          # >0: the model sees system + task + a state message + the last N turns
         keep_reasoning_last: int = -1    # >=0: reasoning_content only in the last K assistant turns of the view
@@ -670,7 +677,8 @@ def make_budget_agent_class():
                 self.tool_call_errors.append(False)
                 if self._cut():
                     self.n_truncated_turns = getattr(self, "n_truncated_turns", 0) + 1
-                    self.add_message("user", self._truncated_msg())
+                    note = self._budget_note()        # long thinking turns get the readout too
+                    self.add_message("user", self._truncated_msg() + (f"\n\n{note}" if note else ""))
                     return {"truncated_turn": True}
                 if self._reviews < c.completion_review:
                     self._reviews += 1
@@ -698,6 +706,18 @@ def make_budget_agent_class():
             self._after_calls(calls)
             return {"outcomes": outcomes}
 
+        def _budget_note(self) -> str:
+            """budget_readout: the readout due now (each threshold once, the highest passed), else ""."""
+            c = self.config
+            used, budget = self._used(), c.output_token_budget
+            due = [f for f in sorted(c.budget_readout) if used >= f * budget and f not in self._readouts_done]
+            if not due:
+                return ""
+            self._readouts_done.update(due)
+            self.harness_events.append(f"budget_{due[-1]}")
+            return BUDGET_MSG.format(used=used, budget=budget, left=max(0, budget - used)) + (
+                BUDGET_PIVOT if c.budget_pivot else "")
+
         def _after_calls(self, calls):
             c = self.config
             notes = []
@@ -717,14 +737,9 @@ def make_budget_agent_class():
                         self.harness_events.append(f"repeat_{self._repeat_n}")
                         notes.append(REPEAT_GENTLE if self._repeat_n == th[0] else REPEAT_DETAILED.format(
                             tool=key[0], n=self._repeat_n, args=args[:500] + ("..." if len(args) > 500 else "")))
-            if c.budget_readout:
-                used, budget = self._used(), c.output_token_budget
-                for f in sorted(c.budget_readout):
-                    if used >= f * budget and f not in self._readouts_done:
-                        self._readouts_done.add(f)
-                        self.harness_events.append(f"budget_{f}")
-                        notes.append(BUDGET_MSG.format(used=used, budget=budget, left=max(0, budget - used)))
-                        break
+            note = self._budget_note()
+            if note:
+                notes.append(note)
             if notes:
                 self.add_message("user", "\n\n".join(notes))
 

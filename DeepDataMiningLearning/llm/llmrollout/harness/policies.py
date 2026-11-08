@@ -20,6 +20,9 @@ not improved for stuck_turns turns (cptool_env BudgetConfig.stuck_*).
                       no further forks), the budget left split evenly. The branches run at the same time but are counted
                       as if run one after another in the model's order, so P(solved within T) stays exact.
                       fork_hint adds a sentence to the task on when to fork.
+Any policy can also make the model budget-aware: budget_hint says the attempt's output budget in the task,
+budget_readout tells it what remains at those fractions (after a tool call or a turn cut off at max_tokens), and
+budget_pivot adds BATS's rule to each readout: switch approach while budget remains instead of patching.
 
 A budget is checked before each model call, and one call may generate up to max_tokens (8,192), so an attempt can
 end a few thousand tokens past its budget. The report counts the tokens actually generated, so P(solved within T)
@@ -29,7 +32,7 @@ Pure logic, no mimoagent: `next_attempt` is unit-tested offline (python harness/
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 
 POLICIES = ("rerun", "restart_at_stuck", "branch_at_stuck", "fork")
 
@@ -48,6 +51,9 @@ class Policy:
     fork_max: int = 3                  # fork: most branches per call
     fork_min_branch: int = 4096        # fork: refused when a branch would get fewer output tokens
     fork_hint: bool = False            # fork: also tell the model in the task when to fork (cptool_env.FORK_HINT)
+    budget_hint: bool = False          # say the attempt's output budget in the task (cptool_env.BUDGET_HINT)
+    budget_readout: list = field(default_factory=list)   # tell the remaining budget at these fractions, e.g. [0.25, 0.5, 0.75]
+    budget_pivot: bool = False         # each readout also says to switch approach when stuck (BATS PIVOT)
 
     def __post_init__(self):
         if self.name not in POLICIES:
@@ -59,6 +65,8 @@ class Policy:
               "stuck_turns": self.stuck_turns, "stop_on_stuck": self.name == "restart_at_stuck"}
         if self.name == "fork":
             ov["fork_min_branch"] = self.fork_min_branch
+        if self.budget_readout:
+            ov.update(budget_readout=list(self.budget_readout), budget_pivot=self.budget_pivot)
         return ov
 
     def fork_tool(self) -> dict | None:
@@ -106,6 +114,8 @@ def _selftest():
     assert Policy().agent_overrides()["stop_on_stuck"] is False
     assert Policy(name="fork").fork_tool() == {"tool": "fork", "config": {"max_branches": 3}} and Policy().fork_tool() is None
     assert next_attempt(Policy(name="fork"), []) == {"kind": "fresh", "budget": 65536}
+    ov = Policy(budget_readout=[0.5], budget_pivot=True).agent_overrides()
+    assert ov["budget_readout"] == [0.5] and ov["budget_pivot"] is True and "budget_readout" not in Policy().agent_overrides()
     print("policies: ok")
 
 

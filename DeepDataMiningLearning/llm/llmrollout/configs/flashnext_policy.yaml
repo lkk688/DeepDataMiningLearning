@@ -8,6 +8,8 @@
 #   branch_at_stuck   as rerun, plus `branches` more continuations from a failed rollout's stuck state
 #   fork              as rerun, plus a fork tool: the model splits an attempt into 2-3 branches, one per approach it
 #                     names, where it decides (added after the first three ran; run.py skips finished variants)
+#   budget            rerun, plus the attempt's budget in the task and readouts of what remains at 25/50/75%
+#   budget_pivot      budget, plus BATS's rule in each readout: switch approach while budget remains
 # The offline simulation from the branch-method screen (analysis/stuck_policy.py, 24 stuck states) predicted
 # rerun > restart_at_stuck at 32K after the stuck point (+0.19) and branch_at_stuck ~ rerun.
 #   python -m llmrollout -c llmrollout/configs/flashnext_policy.yaml --site llmrollout/configs/sites/h200_shared.yaml \
@@ -43,3 +45,5 @@ variants:
   - {label: branch_at_stuck, policy: {name: branch_at_stuck, branches: 1}}
   - {label: fork, policy: {name: fork, fork_max: 3}}
   - {label: fork_hint, policy: {name: fork, fork_max: 3, fork_hint: true}}
+  - {label: budget, policy: {name: rerun, budget_hint: true, budget_readout: [0.25, 0.5, 0.75]}}
+  - {label: budget_pivot, policy: {name: rerun, budget_hint: true, budget_readout: [0.25, 0.5, 0.75], budget_pivot: true}}

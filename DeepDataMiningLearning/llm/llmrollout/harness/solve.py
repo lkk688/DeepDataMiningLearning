@@ -170,7 +170,13 @@ def solve_one(instance, policy, config, traj_dir, a, pm):
         t1 = time.time()
         try:
             if nxt["kind"] == "fresh":
-                rec, got = run_fresh(instance, config, traj_dir, unit, {**overrides, "output_token_budget": nxt["budget"]}, pm)
+                inst = instance
+                if policy.budget_hint:                       # this attempt's budget, in its task
+                    import cptool_env
+                    hint = cptool_env.BUDGET_HINT.format(budget=nxt["budget"], readout=(
+                        " You will be told how much remains as you go." if policy.budget_readout else ""))
+                    inst = {**instance, "problem_statement": instance["problem_statement"] + "\n\n" + hint}
+                rec, got = run_fresh(inst, config, traj_dir, unit, {**overrides, "output_token_budget": nxt["budget"]}, pm)
                 if got and got[1].get("agent_fork") and not rec.get("error"):
                     rec = run_fork(instance, config, traj_dir, unit, policy, got[0], got[1], rec, spent)
                 elif got and rec.get("stuck"):
