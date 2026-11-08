@@ -173,7 +173,8 @@ def solve_one(instance, policy, config, traj_dir, a, pm):
                 inst = instance
                 if notes:                                    # restart_notes: what the failed attempts learned
                     import cptool_env
-                    inst = {**inst, "problem_statement": inst["problem_statement"] + "\n\n" + cptool_env.NOTES_HEAD
+                    head = cptool_env.NOTES_OBJ_HEAD if policy.notes_style == "objective" else cptool_env.NOTES_HEAD
+                    inst = {**inst, "problem_statement": inst["problem_statement"] + "\n\n" + head
                             + "".join(f"\n\nAttempt {j + 1}:\n{n}" for j, n in enumerate(notes))}
                 if policy.budget_hint:                       # this attempt's budget, in its task
                     import cptool_env

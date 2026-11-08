@@ -12,6 +12,8 @@
 #   budget_pivot      budget, plus BATS's rule in each readout: switch approach while budget remains
 #   notes             rerun, plus memory across attempts: a failed attempt writes notes (a side call on its cached
 #                     prefix) that every later attempt's task carries
+#   notes_obj         notes as an objective record (approaches tried, facts checked by running code), and every later
+#                     attempt is told to use a different approach (free notes anchored later attempts on the failed one)
 #   thinksum          rerun, plus a turn cut off at max_tokens is replaced by a summary of its reasoning (side call)
 #                     once the context passes 48K tokens
 # The offline simulation from the branch-method screen (analysis/stuck_policy.py, 24 stuck states) predicted
@@ -53,3 +55,4 @@ variants:
   - {label: budget_pivot, policy: {name: rerun, budget_hint: true, budget_readout: [0.25, 0.5, 0.75], budget_pivot: true}}
   - {label: notes, policy: {name: rerun, restart_notes: true}}
   - {label: thinksum, policy: {name: rerun, trunc_summary: true}}
+  - {label: notes_obj, policy: {name: rerun, restart_notes: true, notes_style: objective}}

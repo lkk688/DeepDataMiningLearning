@@ -323,6 +323,22 @@ NOTES_PROMPT = ("This attempt is over: /work/solution.py did not pass every hidd
                 "counterexamples, time limits), and what the next attempt should do differently. Write the notes as "
                 "your reply.")
 NOTES_HEAD = "Notes from your earlier attempts at this problem (each of them failed):"
+# notes_style objective: a record, not advice. Free notes carried the failed attempt's beliefs ("the model is verified,
+# the judge must differ") and later attempts kept the same approach: 6/52 later attempts solved against 21/51 without
+# notes (78 problems, 2026-11-08). The record lists what was tried and what was checked by running code, and the next
+# attempt is asked for a different approach (as Anthropic's long-running harness marks a feature done only after it
+# passed a test, never on the agent's say-so).
+NOTES_OBJ_PROMPT = ("This attempt is over: /work/solution.py did not pass every hidden test. A new attempt will start "
+                    "from scratch and will see only the record you write now. Write an objective record, not advice, "
+                    "in exactly two sections, at most 150 words in total:\n"
+                    "TRIED: one line per approach you implemented: its key idea and what you observed (for example "
+                    "\"greedy by deadline: passes the samples, fails hidden tests\"). Never call an approach correct "
+                    "or verified.\n"
+                    "FACTS: facts you established by running code or that the statement says explicitly, each with how "
+                    "you know it. Leave out beliefs, guesses and explanations of why the attempt failed.")
+NOTES_OBJ_HEAD = ("Record of your earlier attempts at this problem. Every one of them failed the hidden tests, so each "
+                  "approach under TRIED is wrong or incomplete, however well it was checked; do not reuse it. Choose a "
+                  "different approach, and re-check anything you take from these records.")
 TRUNC_SUMMARY_PROMPT = ("Your previous response was cut off at the length limit. Summarize the reasoning of that response "
                         "for yourself, at most 300 words: the key observations and facts you established, the approach "
                         "you are converging on, and what remains to check or decide. It will replace that response in "
@@ -408,6 +424,7 @@ def make_budget_agent_class():
         fork_min_branch: int = 4096
         # true: a rollout that ends without passing writes notes for the next attempt (agent_notes; NOTES_PROMPT)
         write_notes: bool = False
+        notes_style: str = "free"                     # free (NOTES_PROMPT) | objective (NOTES_OBJ_PROMPT)
         # true: a turn cut off at max_tokens is replaced by a summary of its reasoning and the agent continues from it
         # (TRUNC_SUMMARY_PROMPT), instead of keeping the whole cut-off turn in the context
         trunc_summary: bool = False
@@ -584,7 +601,8 @@ def make_budget_agent_class():
                 return super().run(task, **kwargs)
             finally:
                 if self.config.write_notes and self._online and not self._solved:
-                    self.notes = self._side_query(NOTES_PROMPT, "notes")
+                    prompt = NOTES_OBJ_PROMPT if self.config.notes_style == "objective" else NOTES_PROMPT
+                    self.notes = self._side_query(prompt, "notes")
                 self.restore_best()
 
         def _side_query(self, prompt: str, tag: str) -> str:

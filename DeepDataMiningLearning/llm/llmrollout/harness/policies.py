@@ -60,6 +60,8 @@ class Policy:
     budget_readout: list = field(default_factory=list)   # tell the remaining budget at these fractions, e.g. [0.25, 0.5, 0.75]
     budget_pivot: bool = False         # each readout also says to switch approach when stuck (BATS PIVOT)
     restart_notes: bool = False        # a failed attempt writes notes; every later attempt's task carries them
+    notes_style: str = "free"          # free: the attempt's own advice | objective: what was tried and checked, and
+                                       # the next attempt must try something else (cptool_env.NOTES_OBJ_PROMPT)
     trunc_summary: bool = False        # a turn cut off at max_tokens is replaced by a summary of its reasoning
 
     def __post_init__(self):
@@ -75,7 +77,7 @@ class Policy:
         if self.budget_readout:
             ov.update(budget_readout=list(self.budget_readout), budget_pivot=self.budget_pivot)
         if self.restart_notes:
-            ov["write_notes"] = True
+            ov.update(write_notes=True, notes_style=self.notes_style)
         if self.trunc_summary:
             ov["trunc_summary"] = True
         return ov
