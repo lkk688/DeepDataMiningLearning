@@ -10,6 +10,9 @@
 #                     names, where it decides (added after the first three ran; run.py skips finished variants)
 #   budget            rerun, plus the attempt's budget in the task and readouts of what remains at 25/50/75%
 #   budget_pivot      budget, plus BATS's rule in each readout: switch approach while budget remains
+#   notes             rerun, plus memory across attempts: a failed attempt writes notes (a side call on its cached
+#                     prefix) that every later attempt's task carries
+#   thinksum          rerun, plus a turn cut off at max_tokens is replaced by a summary of its reasoning (side call)
 # The offline simulation from the branch-method screen (analysis/stuck_policy.py, 24 stuck states) predicted
 # rerun > restart_at_stuck at 32K after the stuck point (+0.19) and branch_at_stuck ~ rerun.
 #   python -m llmrollout -c llmrollout/configs/flashnext_policy.yaml --site llmrollout/configs/sites/h200_shared.yaml \
@@ -47,3 +50,5 @@ variants:
   - {label: fork_hint, policy: {name: fork, fork_max: 3, fork_hint: true}}
   - {label: budget, policy: {name: rerun, budget_hint: true, budget_readout: [0.25, 0.5, 0.75]}}
   - {label: budget_pivot, policy: {name: rerun, budget_hint: true, budget_readout: [0.25, 0.5, 0.75], budget_pivot: true}}
+  - {label: notes, policy: {name: rerun, restart_notes: true}}
+  - {label: thinksum, policy: {name: rerun, trunc_summary: true}}

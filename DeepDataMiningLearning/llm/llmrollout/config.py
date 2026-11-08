@@ -213,6 +213,8 @@ class PolicySpec:
     budget_hint: bool = False                         # say the attempt's output budget in the task
     budget_readout: list = field(default_factory=list)  # tell the remaining budget at these fractions
     budget_pivot: bool = False                        # each readout also says to switch approach when stuck
+    restart_notes: bool = False                       # a failed attempt writes notes that later attempts see
+    trunc_summary: bool = False                       # a cut-off turn is replaced by a summary of its reasoning
 
 
 @dataclass

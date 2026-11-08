@@ -155,7 +155,7 @@ def solve_one(instance, policy, config, traj_dir, a, pm):
     pdir = traj_dir / iid
     if pdir.exists():  # an unfinished earlier run of this problem
         pdir.rename(traj_dir / f"{iid}.partial-{int(time.time())}")
-    attempts, kept = [], {}                                  # kept: attempt index -> (messages, extras) of stuck ones
+    attempts, kept, notes = [], {}, []                       # kept: attempt index -> (messages, extras) of stuck ones
     overrides = policy.agent_overrides()
     if policy.fork_tool():                                   # fork: the model may split an attempt
         overrides["tools"] = list(config["agent"]["tools"]) + [policy.fork_tool()]
@@ -171,12 +171,23 @@ def solve_one(instance, policy, config, traj_dir, a, pm):
         try:
             if nxt["kind"] == "fresh":
                 inst = instance
+                if notes:                                    # restart_notes: what the failed attempts learned
+                    import cptool_env
+                    inst = {**inst, "problem_statement": inst["problem_statement"] + "\n\n" + cptool_env.NOTES_HEAD
+                            + "".join(f"\n\nAttempt {j + 1}:\n{n}" for j, n in enumerate(notes))}
                 if policy.budget_hint:                       # this attempt's budget, in its task
                     import cptool_env
                     hint = cptool_env.BUDGET_HINT.format(budget=nxt["budget"], readout=(
                         " You will be told how much remains as you go." if policy.budget_readout else ""))
-                    inst = {**instance, "problem_statement": instance["problem_statement"] + "\n\n" + hint}
+                    inst = {**inst, "problem_statement": inst["problem_statement"] + "\n\n" + hint}
                 rec, got = run_fresh(inst, config, traj_dir, unit, {**overrides, "output_token_budget": nxt["budget"]}, pm)
+                if got:
+                    for key in ("agent_side_calls", "agent_notes"):
+                        if got[1].get(key):
+                            rec[key[len("agent_"):]] = got[1][key]
+                    rec["compressed_turns"] = len(got[1].get("agent_compressed") or [])
+                    if policy.restart_notes and not rec.get("solved") and got[1].get("agent_notes"):
+                        notes.append(got[1]["agent_notes"])
                 if got and got[1].get("agent_fork") and not rec.get("error"):
                     rec = run_fork(instance, config, traj_dir, unit, policy, got[0], got[1], rec, spent)
                 elif got and rec.get("stuck"):

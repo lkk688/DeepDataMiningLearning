@@ -262,6 +262,9 @@ def agent_stats(agent) -> dict:
         stats.update(agent_curve=agent.curve, agent_stuck=agent.stuck, agent_restored_best=agent.restored_best)
     if getattr(agent, "fork_request", None):  # the fork tool's branch point (harness/solve.py runs the branches)
         stats["agent_fork"] = agent.fork_request
+    for key in ("side_calls", "notes", "compressed"):  # write_notes / trunc_summary
+        if getattr(agent, key, None):
+            stats[f"agent_{key}"] = getattr(agent, key)
     return stats
 
 
@@ -307,6 +310,23 @@ REVIEW_MSG = ("Before you finish, review your work against the original task. {f
               "boundary cases (smallest and largest inputs, empty or equal values) and the time limit. If you changed "
               "/work/solution.py after your last test, run it again. If something is wrong, fix it; if everything is "
               "verified, reply with a short final message and no tool call.")  # Step-Code completion review
+# Side calls (write_notes, trunc_summary): one extra model call on the conversation so far plus a short request, with
+# the rollout's own tools and settings, so its prompt is the rollout's cached prefix and only the request is prefilled.
+# Its reply never enters the conversation as a turn; its tokens count as the rollout's.
+NOTES_PROMPT = ("This attempt is over: /work/solution.py did not pass every hidden test. A new attempt will start from "
+                "scratch and will see only the notes you write now, not this conversation. Write notes for it, at most "
+                "200 words: the approach you used, why it failed or what you could not resolve (wrong answers, "
+                "counterexamples, time limits), and what the next attempt should do differently. Keep your thinking "
+                "short and write the notes as your reply.")
+NOTES_HEAD = "Notes from your earlier attempts at this problem (each of them failed):"
+TRUNC_SUMMARY_PROMPT = ("Your previous response was cut off at the length limit. Summarize the reasoning of that response "
+                        "for yourself, at most 300 words: the key observations and facts you established, the approach "
+                        "you are converging on, and what remains to check or decide. It will replace that response in "
+                        "the conversation. Keep your thinking short and write the summary as your reply.")
+TRUNC_SUMMARY_HEAD = "[Summary of my reasoning in this turn, written after it was cut off at the length limit]"
+TRUNC_CONTINUE_MSG = ("Your previous response was cut off at the length limit; its reasoning is summarized above. Continue "
+                      "from that summary.")
+
 # budget_pivot (policies.py budget variants): BATS's PIVOT rule, appended to every readout
 BUDGET_PIVOT = (" If your current approach is not converging (the same tests keep failing, or the idea is too slow for "
                 "the limits), switch to a different approach while you still have budget, rather than patching this one.")
@@ -382,6 +402,12 @@ def make_budget_agent_class():
         fit_context_min: int = 1024
         # fork tool (in `tools`): refused when the budget left would give a branch fewer output tokens than this
         fork_min_branch: int = 4096
+        # true: a rollout that ends without passing writes notes for the next attempt (agent_notes; NOTES_PROMPT)
+        write_notes: bool = False
+        # true: a turn cut off at max_tokens is replaced by a summary of its reasoning and the agent continues from it
+        # (TRUNC_SUMMARY_PROMPT), instead of keeping the whole cut-off turn in the context
+        trunc_summary: bool = False
+        side_max_tokens: int = 4096                   # output tokens of one side call (notes, summary)
 
     class SolvedEarly(TerminatingException):
         """The answer file passes every hidden test (stop_on_pass)."""
@@ -412,6 +438,9 @@ def make_budget_agent_class():
             self.stuck: dict | None = None
             self.restored_best = False
             self.fork_request: dict | None = None
+            self.side_calls: list = []    # {tag, turn, prompt_tokens, cached_tokens, output_tokens} per side call
+            self.notes: str = ""
+            self.compressed: list = []    # truncated turns replaced by their summary: {turn, raw_reasoning, summary}
             if "fork" in self.tool_registry.list_tools():
                 self.add_action_interceptor(self._fork)
 
@@ -546,7 +575,42 @@ def make_budget_agent_class():
             try:
                 return super().run(task, **kwargs)
             finally:
+                if self.config.write_notes and self._online and not self._solved:
+                    self.notes = self._side_query(NOTES_PROMPT, "notes")
                 self.restore_best()
+
+        def _side_query(self, prompt: str, tag: str) -> str:
+            """A side call on the conversation so far plus `prompt` (see NOTES_PROMPT): same tools and settings, so the
+            server serves the prompt from the rollout's cached prefix. Not added to the conversation; its tokens count
+            as the rollout's. Returns the reply ('' on failure) and records its token counts in side_calls."""
+            st = getattr(self.model, "token_stats", None)
+            snap = lambda: (st.input_tokens, st.output_tokens, st.cache_read_tokens) if st else (0, 0, 0)  # noqa: E731
+            b = snap()
+            try:
+                kw = {**self.get_model_query_kwargs(), "max_tokens": self.config.side_max_tokens}
+                r = self.model.query(self.messages + [{"role": "user", "content": prompt}], **kw)
+            except Exception as e:  # noqa: BLE001 - a side call never ends the rollout
+                self.mark(f"{tag} failed: {type(e).__name__}")
+                return ""
+            a = snap()
+            self.side_calls.append({"tag": tag, "turn": self._turns(), "prompt_tokens": a[0] - b[0],
+                                    "cached_tokens": a[2] - b[2], "output_tokens": a[1] - b[1]})
+            text = (r.get("content") or "").strip()
+            if not text:  # cut off while thinking: the end of the reasoning is the best summary there is
+                text = (r.get("reasoning_content") or "").strip()[-2000:]
+            return text
+
+        def _compress_truncated_turn(self) -> bool:
+            """trunc_summary: replace the cut-off turn's reasoning with its summary and ask to continue."""
+            summary = self._side_query(TRUNC_SUMMARY_PROMPT, "trunc_summary")
+            if not summary:
+                return False
+            last = self.messages[-1]
+            self.compressed.append({"turn": self._turns(), "raw_reasoning": last.get("reasoning_content") or "",
+                                    "raw_content": last.get("content") or "", "summary": summary})
+            self.messages[-1] = {**last, "reasoning_content": f"{TRUNC_SUMMARY_HEAD}\n{summary}", "content": ""}
+            self.add_message("user", TRUNC_CONTINUE_MSG)
+            return True
 
         def query(self) -> dict:
             if self._solved:  # raised here, inside the step, so run() ends normally with this status
@@ -652,7 +716,8 @@ def make_budget_agent_class():
                 res = super().step()
                 if res is None and self._cut():
                     self.n_truncated_turns = getattr(self, "n_truncated_turns", 0) + 1
-                    self.add_message("user", TRUNCATED_MSG)
+                    if not (self.config.trunc_summary and self._compress_truncated_turn()):
+                        self.add_message("user", TRUNCATED_MSG)
                     return {"truncated_turn": True}
                 return res
             return self._step_plus()
@@ -678,7 +743,11 @@ def make_budget_agent_class():
                 if self._cut():
                     self.n_truncated_turns = getattr(self, "n_truncated_turns", 0) + 1
                     note = self._budget_note()        # long thinking turns get the readout too
-                    self.add_message("user", self._truncated_msg() + (f"\n\n{note}" if note else ""))
+                    if c.trunc_summary and self._compress_truncated_turn():
+                        if note:
+                            self.add_message("user", note)
+                    else:
+                        self.add_message("user", self._truncated_msg() + (f"\n\n{note}" if note else ""))
                     return {"truncated_turn": True}
                 if self._reviews < c.completion_review:
                     self._reviews += 1

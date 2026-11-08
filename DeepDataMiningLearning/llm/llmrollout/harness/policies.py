@@ -23,6 +23,10 @@ not improved for stuck_turns turns (cptool_env BudgetConfig.stuck_*).
 Any policy can also make the model budget-aware: budget_hint says the attempt's output budget in the task,
 budget_readout tells it what remains at those fractions (after a tool call or a turn cut off at max_tokens), and
 budget_pivot adds BATS's rule to each readout: switch approach while budget remains instead of patching.
+Memory: restart_notes has a failed attempt write notes for the next one (what it tried, why it failed) and puts all
+notes so far in every later attempt's task; trunc_summary replaces a turn cut off at max_tokens by a summary of its
+reasoning. Both are side calls on the rollout's own conversation (cptool_env._side_query), so the server answers
+them from the cached prefix; their tokens count as the attempt's.
 
 A budget is checked before each model call, and one call may generate up to max_tokens (8,192), so an attempt can
 end a few thousand tokens past its budget. The report counts the tokens actually generated, so P(solved within T)
@@ -54,6 +58,8 @@ class Policy:
     budget_hint: bool = False          # say the attempt's output budget in the task (cptool_env.BUDGET_HINT)
     budget_readout: list = field(default_factory=list)   # tell the remaining budget at these fractions, e.g. [0.25, 0.5, 0.75]
     budget_pivot: bool = False         # each readout also says to switch approach when stuck (BATS PIVOT)
+    restart_notes: bool = False        # a failed attempt writes notes; every later attempt's task carries them
+    trunc_summary: bool = False        # a turn cut off at max_tokens is replaced by a summary of its reasoning
 
     def __post_init__(self):
         if self.name not in POLICIES:
@@ -67,6 +73,10 @@ class Policy:
             ov["fork_min_branch"] = self.fork_min_branch
         if self.budget_readout:
             ov.update(budget_readout=list(self.budget_readout), budget_pivot=self.budget_pivot)
+        if self.restart_notes:
+            ov["write_notes"] = True
+        if self.trunc_summary:
+            ov["trunc_summary"] = True
         return ov
 
     def fork_tool(self) -> dict | None:
@@ -114,6 +124,7 @@ def _selftest():
     assert Policy().agent_overrides()["stop_on_stuck"] is False
     assert Policy(name="fork").fork_tool() == {"tool": "fork", "config": {"max_branches": 3}} and Policy().fork_tool() is None
     assert next_attempt(Policy(name="fork"), []) == {"kind": "fresh", "budget": 65536}
+    assert Policy(restart_notes=True, trunc_summary=True).agent_overrides()["write_notes"] is True
     ov = Policy(budget_readout=[0.5], budget_pivot=True).agent_overrides()
     assert ov["budget_readout"] == [0.5] and ov["budget_pivot"] is True and "budget_readout" not in Policy().agent_overrides()
     print("policies: ok")
