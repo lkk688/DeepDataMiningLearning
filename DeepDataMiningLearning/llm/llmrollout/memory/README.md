@@ -25,7 +25,7 @@ experiments `flashnext_policy`, `flashnext_notes_obj_smoke`, value map) and the 
 | `router.py` | `Router`: one call per instance picks a cluster or creates one with a system (Routed CL) |
 | `manager.py` | `MemoryManager`: clusters, routing, the same-instance rule, memory text once at episode start |
 | `hints.py` | `KVHints`: episode, branch point, tool wait, shared memory cluster, for the server (not sent until `sglang_patch` reads them) |
-| `adapters/` | `mimoagent.py`: side calls through a mimoagent agent's own client |
+| `adapters/` | `mimoagent.py`: side calls through a mimoagent agent's own client; `clbench.py`: the memory module as a Continual Learning Bench system (`tools/clbench_install.sh` installs its shim) |
 
 ## Use
 
