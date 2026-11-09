@@ -40,7 +40,7 @@ class MemorySystemMixin:
 
     def __init__(self, model: str = "hosted_vllm/Qwen3.8-Flash-Next", api_base: str = "", served_model: str = "",
                  router=True, default_system: str = "facts", same_instance: str = "exclude",
-                 system_prompt: str = "", name: str = "llmrollout_memory", icl_max_tokens: int = 24000):
+                 system_prompt: str = "", name: str = "llmrollout_memory", icl_max_tokens: int = 100000):
         super().__init__()
         self._name, self.model, self.system_prompt = name, model, system_prompt
         self.base_url = api_base or os.environ.get("HOSTED_VLLM_API_BASE") or os.environ.get("OPENAI_API_BASE", "")

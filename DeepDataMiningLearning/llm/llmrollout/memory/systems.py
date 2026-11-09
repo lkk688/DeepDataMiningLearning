@@ -4,7 +4,8 @@ Each system has read(task, exclude) -> text for the start of an episode and upda
 the instance they came from, so a retry of the same instance can be shown nothing from its own earlier attempts
 (MemoryManager same_instance="exclude"; README.md has the measurement behind that default).
 
-  icl       ICLHistory: the visible episodes themselves (task, final answer, feedback), newest kept within a token budget.
+  icl       ICLHistory: the visible episodes themselves (every query, answer and feedback), newest kept within a token
+            budget; a beginning that every episode shares (a task brief) is shown once.
             Routed CL's strongest single system on related streams; it carries solutions, so transfers_solutions=True.
   facts     FactMemory: environment facts written by a side call on the finished episode (prompts.FACTS_PROMPT), no
             approaches or verdicts; append-only, duplicates dropped.
@@ -22,6 +23,20 @@ from .sidecall import SideCaller
 
 def est_tokens(text: str) -> int:
     return len(text) // 4 + 1
+
+
+def shared_prefix(texts: list, min_chars: int = 200) -> str:
+    """The beginning all texts share, cut back to a line end; '' when shorter than min_chars."""
+    if not texts:
+        return ""
+    p = texts[0]
+    for t in texts[1:]:
+        n = 0
+        while n < min(len(p), len(t)) and p[n] == t[n]:
+            n += 1
+        p = p[:n]
+    p = p[:p.rfind("\n") + 1] if "\n" in p else ""
+    return p if len(p) >= min_chars else ""
 
 
 @dataclass
@@ -62,7 +77,7 @@ class MemorySystem(ABC):
 
 class ICLHistory(MemorySystem):
     name = "icl"
-    description = ("Verbatim earlier episodes in order (task, final answer, feedback), newest kept within a token budget. "
+    description = ("Verbatim earlier episodes in order (queries, answers, feedback), newest kept within a token budget. "
                    "Choose when related tasks continue the same environment and exact earlier facts or outcomes help.")
     transfers_solutions = True
 
@@ -71,17 +86,26 @@ class ICLHistory(MemorySystem):
         self.max_tokens = max_tokens
 
     def update(self, record):
-        parts = [f"Task: {record.task}", f"Answer: {record.final}"] + ([f"Feedback: {record.feedback}"] if record.feedback else [])
-        self.entries.append(Entry(record.instance_id, "\n".join(parts)))
+        turns = [m for m in record.messages if m.get("role") in ("user", "assistant")]
+        if turns:                                    # the whole visible episode
+            text = "\n".join(f"{'Answer' if m['role'] == 'assistant' else 'Query'}: {m.get('content') or ''}" for m in turns)
+        else:
+            text = "\n".join([f"Query: {record.task}", f"Answer: {record.final}"]
+                             + ([f"Feedback: {record.feedback}"] if record.feedback else []))
+        self.entries.append(Entry(record.instance_id, text))
 
     def render(self, entries):
-        kept, used = [], 0
-        for e in reversed(entries):                  # newest first, until the budget is spent
-            if used + est_tokens(e.text) > self.max_tokens:
+        texts = [e.text for e in entries]
+        shared = shared_prefix(texts) if len(texts) > 1 else ""
+        kept, used = [], est_tokens(shared)
+        for t in reversed(texts):                    # newest first, until the budget is spent
+            t = t[len(shared):]
+            if used + est_tokens(t) > self.max_tokens:
                 break
-            kept.append(e); used += est_tokens(e.text)
-        body = "\n\n".join(f"Episode {i + 1}:\n{e.text}" for i, e in enumerate(reversed(kept)))
-        return f"Earlier episodes on related tasks, oldest first:\n\n{body}"
+            kept.append(t); used += est_tokens(t)
+        head = f"Every episode began with:\n{shared}\n\n" if shared else ""
+        body = "\n\n".join(f"Episode {i + 1}:\n{t}" for i, t in enumerate(reversed(kept)))
+        return f"Earlier episodes on related tasks, oldest first.\n\n{head}{body}"
 
 
 class _SideWritten(MemorySystem):

@@ -52,6 +52,15 @@ def main():
         m2.end(EpisodeRecord(f"q{i}", f"task {i}", final=f"answer {i}", feedback="ok"))
     text = m2.begin("q9", "task 9")
     assert "answer 4" in text and "answer 0" not in text
+    # icl keeps the whole visible episode and shows a shared brief once
+    m4 = MemoryManager(default_system="icl")
+    brief = "=== Brief ===\n" + "rules of the game\n" * 20
+    for i in range(3):
+        msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": f"{brief}hand {i}: flop"},
+                {"role": "assistant", "content": "raise"}, {"role": "user", "content": f"FEEDBACK: won {i}"}]
+        m4.end(EpisodeRecord(f"h{i}", "t", messages=msgs))
+    t4 = m4.begin("h9", "t")
+    assert t4.count("rules of the game") == 20 and "hand 2: flop" in t4 and "FEEDBACK: won 1" in t4
 
     # router: reuse, create, and fall back on garbage
     ids, systems = {"cluster-0001"}, set(SYSTEMS)
