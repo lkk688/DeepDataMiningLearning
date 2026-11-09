@@ -49,6 +49,22 @@ def _load_graders():
 graders = _load_graders()
 import cp_stdio  # noqa: E402  (graders/ is on sys.path now: problem data and extract_code)
 
+
+def _load_memory():
+    """../memory (the harness-independent memory module) as the package `llmrollout_memory`."""
+    if "llmrollout_memory" not in sys.modules:
+        d = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "memory")
+        spec = importlib.util.spec_from_file_location("llmrollout_memory", os.path.join(d, "__init__.py"),
+                                                      submodule_search_locations=[d])
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["llmrollout_memory"] = mod
+        spec.loader.exec_module(mod)
+    return sys.modules["llmrollout_memory"]
+
+
+memory = _load_memory()
+from llmrollout_memory.adapters import mimoagent as memory_mimoagent  # noqa: E402
+
 from mimoagent import Environment  # noqa: E402
 from mimoagent.environments.datasets.base import REWARD_TESTBED_CORRUPTED, DatasetEnvironment  # noqa: E402
 
@@ -316,7 +332,7 @@ REVIEW_MSG = ("Before you finish, review your work against the original task. {f
 # ends with an assistant turn whose thinking is already closed (SIDE_NO_THINK, sent with continue_final_message), the
 # same text the chat template writes for enable_thinking=false. enable_thinking=false itself would also drop the
 # reasoning instructions from the system prompt, and the prompt would no longer match the cached prefix.
-SIDE_NO_THINK = "\n</think>\n\n"
+SIDE_NO_THINK = memory.NO_THINK["qwen3"]
 NOTES_PROMPT = ("This attempt is over: /work/solution.py did not pass every hidden test. A new attempt will start from "
                 "scratch and will see only the notes you write now, not this conversation. Write notes for it, at most "
                 "200 words: the approach you used, why it failed or what you could not resolve (wrong answers, "
@@ -609,28 +625,14 @@ def make_budget_agent_class():
             """A side call on the conversation so far plus `prompt` (see NOTES_PROMPT): same tools and settings, so the
             server serves the prompt from the rollout's cached prefix. Not added to the conversation; its tokens count
             as the rollout's. Returns the reply ('' on failure) and records its token counts in side_calls."""
-            st = getattr(self.model, "token_stats", None)
-            snap = lambda: (st.input_tokens, st.output_tokens, st.cache_read_tokens) if st else (0, 0, 0)  # noqa: E731
-            b = snap()
-            msgs = self.messages + [{"role": "user", "content": prompt}]
-            kw = {**self.get_model_query_kwargs(), "max_tokens": self.config.side_max_tokens}
-            if not self.config.side_think:
-                msgs.append({"role": "assistant", "content": SIDE_NO_THINK})
-                kw["continue_final_message"] = True
-            try:
-                r = self.model.query(msgs, **kw)
-            except Exception as e:  # noqa: BLE001 - a side call never ends the rollout
-                self.mark(f"{tag} failed: {type(e).__name__}")
+            side = memory_mimoagent.side_caller(self, self.config.side_max_tokens, self.config.side_think)
+            res = side.ask(self.messages, prompt, tag=tag)   # never raises: a side call never ends the rollout
+            if res.error:
+                self.mark(f"{tag} failed: {res.error.split(':')[0]}")
                 return ""
-            a = snap()
-            self.side_calls.append({"tag": tag, "turn": self._turns(), "prompt_tokens": a[0] - b[0],
-                                    "cached_tokens": a[2] - b[2], "output_tokens": a[1] - b[1]})
-            text = (r.get("content") or "").strip()
-            if not text and not self.config.side_think:  # the reasoning parser may file the whole reply as reasoning
-                text = (r.get("reasoning_content") or "").replace("</think>", "").strip()
-            elif not text:  # cut off while thinking: the end of the reasoning is the best summary there is
-                text = (r.get("reasoning_content") or "").strip()[-2000:]
-            return text
+            self.side_calls.append({"tag": tag, "turn": self._turns(), "prompt_tokens": res.prompt_tokens,
+                                    "cached_tokens": res.cached_tokens, "output_tokens": res.output_tokens})
+            return res.text
 
         def _compress_truncated_turn(self) -> bool:
             """trunc_summary: replace the cut-off turn's reasoning with its summary and ask to continue, once the

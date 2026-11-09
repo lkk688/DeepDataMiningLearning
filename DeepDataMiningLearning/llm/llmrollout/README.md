@@ -47,6 +47,7 @@ memory split between KV and slots that suits branches (many slots) is wrong for 
 | `report.py` | `REPORT.md` of an output folder, written by every run: dates, git commit, host, command, the config and what differs between variants, the results (for `solve`: P(solved within T) per policy and paired differences with bootstrap intervals). |
 | `sglang_patch/apply.py` | SGLang 0.5.23 patch, off unless its flags are set: branch slot accounting and episode KV retention. |
 | `harness/` | The agent harness: mimoagent with the cptool task, tools in a Docker sandbox; `policies.py` + `solve.py` (rollout policies, including the model's own `fork` tool), `branch.py` (continuations from saved states), `value_states.py` (branch-point value map states). See `harness/README.md`. |
+| `memory/` | Long-horizon memory independent of the harness: side calls on the cached prefix, memory systems (icl, facts, progress), a Routed-CL router, KV hints for the server. See `memory/README.md`. |
 | `graders/` | Answer scoring outside the sandbox, chosen by config (`grader.name`, or a row's `grader`): `cp_stdio` (LiveCodeBench testing_util in judge containers), `cp_remote` (the same over HTTP, `judge_server.py`), `cp_ioi` (C++ IOI subtasks). See `graders/__init__.py`. |
 | `analysis/` | Offline analysis of finished runs: branching vs re-runs, branch methods, policy simulation, the success estimator. See `analysis/README.md`. |
 | `tools/` | `install_sglang.sh`, `sync.sh`, `pick_rows.py`, and the `prefill_probe.py` / `seed_probe.py` probes. |
