@@ -15,6 +15,15 @@ FACTS_PROMPT = ("This episode is over. Later episodes on related tasks will see 
                 "interfaces, formats, schemas, conventions, tools and how they behave. One fact per line, each with how "
                 "you know it, at most 12 lines. Do not describe your approach, your answer, whether it worked, or advice.")
 
+# After an episode on an environment that later episodes keep observing: its current state (StateMemory). Observations
+# and estimates of the environment, not approaches or verdicts, so it is progress memory in the sense above.
+STATE_PROMPT = ("This episode is over. The next episode on this environment will see only the state you write now, in "
+                "place of the state shown at the start of this one. Write the current state of the environment: "
+                "everything established so far, from that earlier state and from this episode's inputs, observations "
+                "and feedback, merged into one record. Keep observations and estimates with their evidence (values, how "
+                "many times seen, when last seen), and keep entries not observed this time unless the evidence says they "
+                "are gone. Group related entries, at most 60 lines. Do not describe your approach or give advice.")
+
 # During a long task, at a phase boundary or before compaction: progress so far (ProgressLog)
 PROGRESS_PROMPT = ("Pause and record progress, without continuing the task. List what has been completed and checked so "
                    "far: steps done, files written and what they hold, checks that passed and how they were run. One item "
@@ -44,7 +53,10 @@ ROUTER_SYSTEM = ("You route tasks among memory systems. Each existing cluster ow
                  "descriptions. Reuse a cluster only when its description says its state applies to the same scope "
                  "(same environment, codebase, database, opponent or domain) and is likely to help without conflict; "
                  "otherwise create a new cluster, choosing the system whose description best matches what could transfer, "
-                 "and describe the scope of future tasks it should serve.\n"
+                 "and describe the scope of future tasks it should serve. Decide what the next tasks need from earlier "
+                 "ones: when the task says to carry or transfer knowledge across tasks, or later tasks observe the same "
+                 "environment, they need its observations, and a system that keeps only facts about interfaces and "
+                 "formats cannot carry them.\n"
                  "Reply with one JSON object and nothing else, either\n"
                  '{"kind": "existing", "cluster_id": "<id>"}\n'
                  'or {"kind": "new", "system": "<system name>", "description": "<scope of future tasks>"}')

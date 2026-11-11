@@ -61,6 +61,35 @@ def main():
         m4.end(EpisodeRecord(f"h{i}", "t", messages=msgs))
     t4 = m4.begin("h9", "t")
     assert t4.count("rules of the game") == 20 and "hand 2: flop" in t4 and "FEEDBACK: won 1" in t4
+    # icl as turns: the brief once in the text and cut from the queries; the next context extends the last one
+    c3 = m4.begin_context("h9", "t")
+    assert c3.strip == brief and c3.text.count("rules of the game") == 20 and c3.turns[0]["content"] == "hand 0: flop"
+    live = [{"role": "system", "content": c3.text}] + c3.turns + [{"role": "user", "content": "hand 3: flop"},
+                                                                    {"role": "assistant", "content": "fold"}]
+    m4.end(EpisodeRecord("h3", "t", messages=live, start=1 + len(c3.turns)))
+    c4 = m4.begin_context("h10", "t")
+    assert c4.text == c3.text and c4.turns[:len(c3.turns)] == c3.turns and c4.turns[-2]["content"] == "hand 3: flop"
+    # past the budget the oldest episodes go in one chunk, then the prefix holds again
+    m6 = MemoryManager(default_system="icl", system_kwargs={"icl": {"max_tokens": 100}})
+    firsts = []
+    for i in range(12):
+        m6.end(EpisodeRecord(f"e{i}", "t", messages=[{"role": "user", "content": f"query {i} " + "x" * 80},
+                                                     {"role": "assistant", "content": f"answer {i}"}]))
+        m6.begin_context(f"n{i}", "t")
+        firsts.append(m6.clusters[0].system.first)
+    assert firsts == sorted(firsts) and len(set(firsts)) < len(firsts) // 2 and max(firsts) > 0
+
+    # state: rewritten after every episode, the newest shown, never an instance's own; a failed write keeps the last
+    m7 = MemoryManager(default_system="state")
+    m7.end(EpisodeRecord("s1", "scan 1", side=SideCaller(fake_query(["tx 30.5 MHz seen 1x"]))))
+    m7.end(EpisodeRecord("s2", "scan 2", side=SideCaller(fake_query(["tx 30.5 MHz seen 2x; tx 80 MHz seen 1x"]))))
+    m7.end(EpisodeRecord("s3", "scan 3", side=SideCaller(fake_query([""]))))
+    assert "seen 2x" in m7.begin("s4", "scan 4") and "seen 1x" in m7.begin("s2", "scan 2")
+    # facts: near-duplicates (same words, a different source note) are dropped too
+    m8 = MemoryManager(default_system="facts")
+    m8.end(EpisodeRecord("f1", "t", side=SideCaller(fake_query(["- The band spans 0.0 to 168.0 MHz. (Observed in scan 1)"]))))
+    m8.end(EpisodeRecord("f2", "t", side=SideCaller(fake_query(["- The band spans 0.0 to 168.0 MHz (scan metadata)"]))))
+    assert len(m8.clusters[0].system.entries) == 1
 
     # router: reuse, create, and fall back on garbage
     ids, systems = {"cluster-0001"}, set(SYSTEMS)

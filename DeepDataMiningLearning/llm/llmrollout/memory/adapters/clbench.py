@@ -1,8 +1,9 @@
 """Continual Learning Bench (github.com/pgasawa/continual-learning-bench): the memory module as a CL-Bench system.
 
-Each instance runs as its own conversation: the system prompt (if any) plus the memory text from
-MemoryManager.begin(), then the task's queries and feedback, answered through CL-Bench's own structured-output call
-(the same path as its ICL baseline in chat mode). When the task marks the instance complete, MemoryManager.end() updates
+Each instance runs as its own conversation: the system prompt (if any) plus the memory from
+MemoryManager.begin_context() (its text in the system message; icl's earlier episodes as turns before the instance's own,
+with a shared brief shown once and cut from the queries), then the task's queries and feedback, answered through
+CL-Bench's own structured-output call (the same path as its ICL baseline in chat mode). When the task marks the instance complete, MemoryManager.end() updates
 the instance's cluster, writing with side calls on that conversation (the server's cached prefix). reset() clears the
 conversation and the memory: CL-Bench calls it once per run and, in its stateless baseline phase, between instances.
 
@@ -65,25 +66,32 @@ class MemorySystemMixin:
         self.mem = MemoryManager(router=Router(self.query, SYSTEMS, c["default_system"]) if c["router"] else None,
                                  default_system=c["default_system"], same_instance=c["same_instance"],
                                  system_kwargs={"icl": {"max_tokens": c["icl_max_tokens"]}})
-        self.episode, self.instance, self.task, self.memory_text = [], None, "", ""
+        self.episode, self.instance, self.task, self.memory_text, self.strip, self.start = [], None, "", "", "", 0
+        self.memory_turns = 0
 
     def _start(self, query) -> None:
         self.instance, self.task = query.instance_id, query.prompt or ""
-        self.memory_text = self.mem.begin(str(query.instance_id), self.task)
-        system = "\n\n".join(x for x in (self.system_prompt, self.memory_text) if x)
-        self.episode = [{"role": "system", "content": system}] if system else []
+        ctx = self.mem.begin_context(str(query.instance_id), self.task)
+        self.memory_text, self.memory_turns, self.strip = ctx.text, len(ctx.turns), ctx.strip
+        system = "\n\n".join(x for x in (self.system_prompt, ctx.text) if x)
+        self.episode = ([{"role": "system", "content": system}] if system else []) + ctx.turns
+        self.start = len(self.episode)              # the instance's own messages begin here
 
     def respond(self, query):
         if query.instance_id != self.instance:
             self._start(query)
-        self.episode.append({"role": "user", "content": query.prompt or "(no content)"})
+        prompt = query.prompt or "(no content)"
+        if self.strip and prompt.startswith(self.strip):
+            prompt = prompt[len(self.strip):]
+        self.episode.append({"role": "user", "content": prompt})
         action, usage_event = self._complete(model=self.model, messages=self.episode,
                                              response_schema=query.response_schema)
         self.record_usage_event(usage_event)
         self.episode.append({"role": "assistant", "content": action.model_dump_json()})
         return self._response_cls(action=action, metadata={
             "system_type": "llmrollout_memory", "instance": query.instance_id,
-            "memory_chars": len(self.memory_text), "cluster": self.mem.assignment.get(str(query.instance_id))})
+            "memory_chars": len(self.memory_text), "memory_turns": self.memory_turns,
+            "cluster": self.mem.assignment.get(str(query.instance_id))})
 
     def observe(self, observation, next_query=None) -> None:
         content = (observation.content or "").strip()
@@ -92,7 +100,7 @@ class MemorySystemMixin:
         if getattr(observation, "instance_complete", True) and self.instance is not None:
             side = SideCaller(self.query, {})
             final = next((m["content"] for m in reversed(self.episode) if m["role"] == "assistant"), "")
-            self.mem.end(EpisodeRecord(str(self.instance), self.task, list(self.episode), final, content, side))
+            self.mem.end(EpisodeRecord(str(self.instance), self.task, list(self.episode), final, content, side, self.start))
             self.side_calls += side.log
             self.instance = None
 

@@ -2,6 +2,7 @@
 
     m = MemoryManager(router=Router(query, SYSTEMS))          # router=None: one cluster with `default_system`
     text = m.begin(instance_id, task)                         # memory to put in the episode's first context ('' = none)
+    ctx = m.begin_context(instance_id, task)                  # or: system text + earlier turns + a brief to strip
     ... the episode runs ...
     m.end(EpisodeRecord(instance_id, task, messages, final, feedback, side))
 
@@ -17,7 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .systems import SYSTEMS, EpisodeRecord, MemorySystem
+from .systems import SYSTEMS, Context, EpisodeRecord, MemorySystem
 
 
 @dataclass
@@ -62,8 +63,15 @@ class MemoryManager:
 
     def begin(self, instance_id: str, task: str) -> str:
         c = self.cluster_of(instance_id, task)
-        exclude = instance_id if self.same_instance == "exclude" else None
-        return c.system.read(task, exclude=exclude)
+        return c.system.read(task, exclude=self._exclude(instance_id))
+
+    def begin_context(self, instance_id: str, task: str) -> Context:
+        """Like begin(), as a Context: icl's earlier episodes come as turns that keep the prompt append-only."""
+        c = self.cluster_of(instance_id, task)
+        return c.system.context(task, exclude=self._exclude(instance_id))
+
+    def _exclude(self, instance_id):
+        return instance_id if self.same_instance == "exclude" else None
 
     def end(self, record: EpisodeRecord) -> None:
         c = self.cluster_of(record.instance_id, record.task)

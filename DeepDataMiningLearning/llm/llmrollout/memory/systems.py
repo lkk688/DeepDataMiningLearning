@@ -1,19 +1,27 @@
 """Memory systems: what a cluster keeps from finished episodes and what it shows the next one.
 
-Each system has read(task, exclude) -> text for the start of an episode and update(record) after one. Entries remember
-the instance they came from, so a retry of the same instance can be shown nothing from its own earlier attempts
+Each system has read(task, exclude) -> text for the start of an episode, context(task, exclude) -> Context (text for the
+system message plus earlier turns to put before the episode's own), and update(record) after one. Entries remember the
+instance they came from, so a retry of the same instance can be shown nothing from its own earlier attempts
 (MemoryManager same_instance="exclude"; README.md has the measurement behind that default).
 
-  icl       ICLHistory: the visible episodes themselves (every query, answer and feedback), newest kept within a token
-            budget; a beginning that every episode shares (a task brief) is shown once.
+  icl       ICLHistory: the visible episodes themselves (every query, answer and feedback). context() gives them as
+            conversation turns before the episode's own, append-only: the next request extends the last one, so a
+            hybrid model's prefix cache (Mamba state kept only at the end of a prefill) serves it. Over the token budget
+            it evicts the oldest episodes in one chunk, down to evict_to of the budget, so the prefix changes rarely.
+            A beginning every episode's first query shares (a task brief) is shown once, in the system message.
             Routed CL's strongest single system on related streams; it carries solutions, so transfers_solutions=True.
+  state     StateMemory: the current state of one environment that later tasks keep observing (inventories,
+            measurements, estimates with their evidence), rewritten by a side call after every episode
+            (prompts.STATE_PROMPT); the newest version is shown.
   facts     FactMemory: environment facts written by a side call on the finished episode (prompts.FACTS_PROMPT), no
-            approaches or verdicts; append-only, duplicates dropped.
+            observations, approaches or verdicts; append-only, near-duplicates dropped.
   progress  ProgressLog: progress of one long task (prompts.PROGRESS_PROMPT), for resuming it after compaction or
             interruption; append-only.
 """
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
@@ -48,12 +56,23 @@ class EpisodeRecord:
     final: str = ""                      # the episode's answer or last action, as visible text
     feedback: str = ""                   # visible feedback the environment gave, if any
     side: SideCaller | None = None       # side calls on the episode's own conversation (cached prefix)
+    start: int = 0                       # messages before this index came from memory (Context), not the episode
+
+
+@dataclass
+class Context:
+    """What an episode starts with: text for its system message, earlier turns to put before its own, and a beginning
+    to cut from its own user messages (shown once, in text)."""
+    text: str = ""
+    turns: list = field(default_factory=list)
+    strip: str = ""
 
 
 @dataclass
 class Entry:
     instance_id: str
     text: str
+    turns: list = field(default_factory=list)
 
 
 class MemorySystem(ABC):
@@ -74,60 +93,120 @@ class MemorySystem(ABC):
         shown = [e for e in self.entries if exclude is None or e.instance_id != exclude]
         return self.render(shown) if shown else ""
 
+    def context(self, task: str, exclude: str | None = None) -> Context:
+        return Context(self.read(task, exclude))
+
 
 class ICLHistory(MemorySystem):
     name = "icl"
     description = ("Verbatim earlier episodes in order (queries, answers, feedback), newest kept within a token budget. "
-                   "Choose when related tasks continue the same environment and exact earlier facts or outcomes help.")
+                   "Choose when related tasks continue the same environment and exact earlier inputs, answers or "
+                   "outcomes help.")
     transfers_solutions = True
 
-    def __init__(self, max_tokens: int = 24000):
+    def __init__(self, max_tokens: int = 24000, evict_to: float = 0.5):
         super().__init__()
-        self.max_tokens = max_tokens
+        self.max_tokens, self.evict_to = max_tokens, evict_to
+        self.first = 0                   # episodes before this one were evicted; it only moves forward
+        self.brief = None                # what every first query begins with, fixed once two episodes exist
 
     def update(self, record):
-        turns = [m for m in record.messages if m.get("role") in ("user", "assistant")]
-        if turns:                                    # the whole visible episode
-            text = "\n".join(f"{'Answer' if m['role'] == 'assistant' else 'Query'}: {m.get('content') or ''}" for m in turns)
-        else:
-            text = "\n".join([f"Query: {record.task}", f"Answer: {record.final}"]
-                             + ([f"Feedback: {record.feedback}"] if record.feedback else []))
-        self.entries.append(Entry(record.instance_id, text))
+        turns = [{"role": m["role"], "content": m.get("content") or ""}
+                 for m in record.messages[record.start:] if m.get("role") in ("user", "assistant")]
+        if not turns:                                # the whole visible episode, or its task, answer and feedback
+            turns = [{"role": "user", "content": record.task}, {"role": "assistant", "content": record.final}] + (
+                [{"role": "user", "content": f"FEEDBACK: {record.feedback}"}] if record.feedback else [])
+        self.entries.append(Entry(record.instance_id, self._as_text(turns), turns))
+        if self.brief is None and len(self.entries) == 2:
+            self.brief = shared_prefix([e.turns[0]["content"] for e in self.entries])
+
+    def _strip(self, text: str) -> str:
+        return text[len(self.brief):] if self.brief and text.startswith(self.brief) else text
+
+    @staticmethod
+    def _as_text(turns) -> str:
+        return "\n".join(f"{'Answer' if t['role'] == 'assistant' else 'Query'}: {t['content']}" for t in turns)
+
+    def _kept(self, exclude):
+        """Episodes from self.first on. Past the budget the oldest go in one chunk, down to evict_to of it."""
+        size = lambda e: sum(est_tokens(self._strip(t["content"])) for t in e.turns)
+        total = est_tokens(self.brief or "") + sum(size(e) for e in self.entries[self.first:])
+        if total > self.max_tokens:
+            while self.first < len(self.entries) and total > self.evict_to * self.max_tokens:
+                total -= size(self.entries[self.first])
+                self.first += 1
+        return [e for e in self.entries[self.first:] if exclude is None or e.instance_id != exclude]
+
+    def _head(self, intro):
+        return intro + (f"\nEvery episode's first query began with the text below, left out of the episodes:\n"
+                        f"{self.brief}" if self.brief else "")
+
+    def read(self, task, exclude=None):
+        kept = self._kept(exclude)
+        return self.render(kept) if kept else ""
 
     def render(self, entries):
-        texts = [e.text for e in entries]
-        shared = shared_prefix(texts) if len(texts) > 1 else ""
-        kept, used = [], est_tokens(shared)
-        for t in reversed(texts):                    # newest first, until the budget is spent
-            t = t[len(shared):]
-            if used + est_tokens(t) > self.max_tokens:
-                break
-            kept.append(t); used += est_tokens(t)
-        head = f"Every episode began with:\n{shared}\n\n" if shared else ""
-        body = "\n\n".join(f"Episode {i + 1}:\n{t}" for i, t in enumerate(reversed(kept)))
-        return f"Earlier episodes on related tasks, oldest first.\n\n{head}{body}"
+        body = "\n\n".join(f"Episode {i + 1}:\n{self._as_text([dict(t, content=self._strip(t['content'])) for t in e.turns])}"
+                           for i, e in enumerate(entries))
+        return f"{self._head('Earlier episodes on related tasks, oldest first.')}\n\n{body}"
+
+    def context(self, task, exclude=None):
+        kept = self._kept(exclude)
+        if not kept:
+            return Context()
+        turns = [{"role": t["role"], "content": self._strip(t["content"])} for e in kept for t in e.turns]
+        return Context(self._head("Earlier episodes on related tasks come first as conversation turns, oldest first, "
+                                  "then this episode."), turns, self.brief or "")
+
+
+class StateMemory(MemorySystem):
+    name = "state"
+    description = ("The current state of one environment that later tasks keep observing: what has been observed so far "
+                   "(inventories, measurements, estimates, each with its evidence), rewritten after every episode to "
+                   "fold in that episode's observations and feedback. Choose when a sequence of tasks observes the same "
+                   "environment and what was observed in one task must be carried forward to the next.")
+
+    def update(self, record):
+        if record.side is None:
+            return
+        res = record.side.ask(record.messages, prompts.STATE_PROMPT, tag="state", max_tokens=3072)
+        if res.text.strip():                         # a failed write keeps the previous state
+            self.entries.append(Entry(record.instance_id, res.text.strip()))
+
+    def read(self, task, exclude=None):
+        e = next((e for e in reversed(self.entries) if exclude is None or e.instance_id != exclude), None)
+        return self.render([e]) if e else ""
+
+    def render(self, entries):
+        return ("State of this environment as observed in earlier episodes (each entry with its evidence; update it "
+                "with what you observe now):\n" + entries[-1].text)
+
+
+def _words(line: str) -> set:
+    return set(re.findall(r"[a-z0-9_]+(?:\.[a-z0-9_]+)*", re.sub(r"\([^)]*\)\s*$", "", line.lower())))   # drop "(observed in ...)"
 
 
 class _SideWritten(MemorySystem):
     """A system whose entries a side call writes on the finished episode's own conversation."""
-    prompt, tag, max_lines = "", "", 12
+    prompt, tag, max_lines, near = "", "", 12, 0.7
 
     def update(self, record):
         if record.side is None:
             return
         res = record.side.ask(record.messages, self.prompt, tag=self.tag, max_tokens=1024)
-        seen = {e.text for e in self.entries}
+        seen = [_words(e.text) for e in self.entries]
         for line in res.text.splitlines():
             line = line.strip().lstrip("-*0123456789. ").strip()
-            if line and line not in seen:
-                self.entries.append(Entry(record.instance_id, line)); seen.add(line)
+            w = _words(line)
+            if line and w and not any(len(w & s) / len(w | s) >= self.near for s in seen):   # near-duplicates too
+                self.entries.append(Entry(record.instance_id, line)); seen.append(w)
 
 
 class FactMemory(_SideWritten):
     name = "facts"
-    description = ("Facts about the environment established in earlier episodes (interfaces, formats, schemas, "
-                   "conventions), no approaches or verdicts. Choose when related tasks share an environment whose facts "
-                   "take effort to rediscover.")
+    description = ("Static facts about the environment's interfaces, formats, schemas, tools and conventions, never "
+                   "observations, measurements or estimates. Choose when related tasks share tools or data formats whose "
+                   "details take effort to rediscover, and nothing observed in one task is needed by the next.")
     prompt, tag = prompts.FACTS_PROMPT, "facts"
 
     def render(self, entries):
@@ -144,4 +223,4 @@ class ProgressLog(_SideWritten):
         return "Progress recorded so far (completed and checked):\n" + "\n".join(f"- {e.text}" for e in entries)
 
 
-SYSTEMS = {cls.name: cls for cls in (ICLHistory, FactMemory, ProgressLog)}
+SYSTEMS = {cls.name: cls for cls in (ICLHistory, StateMemory, FactMemory, ProgressLog)}
