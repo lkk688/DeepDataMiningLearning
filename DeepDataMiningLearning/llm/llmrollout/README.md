@@ -45,7 +45,7 @@ memory split between KV and slots that suits branches (many slots) is wrong for 
 | `gate.py` | Episode admission gate: an HTTP proxy that bounds live agent episodes, AIMD on the prefix-cache hit rate. |
 | `summarize.py` | One table per output folder: server capacity, sweep, pass@k, agent, branch and solve runs. |
 | `report.py` | `REPORT.md` of an output folder, written by every run: dates, git commit, host, command, the config and what differs between variants, the results (for `solve`: P(solved within T) per policy and paired differences with bootstrap intervals). |
-| `sglang_patch/apply.py` | SGLang 0.5.23 patch, off unless its flags are set: branch slot accounting and episode KV retention. |
+| `sglang_patch/apply.py` | SGLang 0.5.23 patch, off unless its flags are set: branch slot accounting and episode KV retention, optionally steered by the harness's KV hints. |
 | `harness/` | The agent harness: mimoagent with the cptool task, tools in a Docker sandbox; `policies.py` + `solve.py` (rollout policies, including the model's own `fork` tool), `branch.py` (continuations from saved states), `value_states.py` (branch-point value map states). See `harness/README.md`. |
 | `memory/` | Long-horizon memory independent of the harness: side calls on the cached prefix, memory systems (icl, facts, progress), a Routed-CL router, KV hints for the server. See `memory/README.md`. |
 | `graders/` | Answer scoring outside the sandbox, chosen by config (`grader.name`, or a row's `grader`): `cp_stdio` (LiveCodeBench testing_util in judge containers), `cp_remote` (the same over HTTP, `judge_server.py`), `cp_ioi` (C++ IOI subtasks). See `graders/__init__.py`. |

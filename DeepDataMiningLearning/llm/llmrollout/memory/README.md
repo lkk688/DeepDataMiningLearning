@@ -26,7 +26,7 @@ experiments `flashnext_policy`, `flashnext_notes_obj_smoke`, value map) and the 
 | `systems.py` | `MemorySystem` with `read` / `context` / `update`; `icl` (verbatim episodes, as append-only turns), `state` (the environment's current observed state, rewritten by side call), `facts` (static environment facts by side call), `progress` (one long task's checked progress) |
 | `router.py` | `Router`: one call per instance picks a cluster or creates one with a system (Routed CL) |
 | `manager.py` | `MemoryManager`: clusters, routing, the same-instance rule, memory once at episode start (`begin` text, `begin_context` text + turns) |
-| `hints.py` | `KVHints`: episode, branch point, tool wait, shared memory cluster, for the server (not sent until `sglang_patch` reads them) |
+| `hints.py` | `KVHints`: episode, branch point, tool wait, end of episode, shared memory cluster, sent in `custom_params`; `sglang_patch` (`SGLANG_EPISODE_KV_HINTS`) reads episode, tool wait, final and release, the harness sends them with `patch.episode_hints` |
 | `adapters/` | `mimoagent.py`: side calls through a mimoagent agent's own client; `clbench.py`: the memory module as a Continual Learning Bench system (`tools/clbench_install.sh` installs its shim) |
 
 ## Use

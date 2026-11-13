@@ -23,6 +23,8 @@ def patch_env(p) -> dict:
     if p.episode_ttl_s:
         env.update(SGLANG_EPISODE_KV_TTL=str(p.episode_ttl_s), SGLANG_EPISODE_KV_MAX_PCT=str(p.episode_max_pct),
                    SGLANG_EPISODE_KV_MIN_RUNNING=str(p.episode_min_running))
+        if p.episode_hints:
+            env.update(SGLANG_EPISODE_KV_HINTS="1", SGLANG_EPISODE_KV_MAX_TTL=str(p.episode_max_ttl_s))
     if p.skip_decode_lock:
         env["SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK"] = "1"
     return env

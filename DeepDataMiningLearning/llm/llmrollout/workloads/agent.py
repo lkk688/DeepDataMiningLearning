@@ -42,10 +42,11 @@ def counters(url: str) -> dict:
     return out
 
 
-def harness_env(root: Path, base_url: str, model: str, label: str, grader: dict) -> dict:
+def harness_env(root: Path, base_url: str, model: str, label: str, grader: dict, kv_hints: bool = False) -> dict:
     """Environment of one harness run: the model endpoint (read by harness/configs/*.yaml), uv on PATH, the data root
-    the graders read tests from, the grader (graders/: $LLMROLLOUT_GRADER) and the label of its judge containers."""
-    return {**os.environ, "OPENAI_BASE_URL": base_url, "OPENAI_API_KEY": "none", "MIMOAGENT_MODEL_NAME": model,
+    the graders read tests from, the grader (graders/: $LLMROLLOUT_GRADER), the label of its judge containers, and
+    whether the agent sends KV hints (patch.episode_hints)."""
+    return {**os.environ, "LLMROLLOUT_KV_HINTS": "1" if kv_hints else "0", "OPENAI_BASE_URL": base_url, "OPENAI_API_KEY": "none", "MIMOAGENT_MODEL_NAME": model,
             "AGENTRL_ROOT": str(root), "PATH": f"{root / 'tools/bin'}:{os.environ.get('PATH', '')}",
             "UV_CACHE_DIR": os.environ.get("UV_CACHE_DIR", str(root / "tools/uv-cache")),
             "UV_PYTHON_INSTALL_DIR": os.environ.get("UV_PYTHON_INSTALL_DIR", str(root / "tools/uv-python")),
@@ -108,7 +109,8 @@ def run(spec, url, out):
         gate, target = start_gate(spec, url, out)
     before, t0 = counters(url), time.time()
     run_dir = out / f"agent_{spec.label}"
-    env = harness_env(spec.root(), target + "/v1", spec.served_name(), spec.label, grader_config(spec))
+    env = harness_env(spec.root(), target + "/v1", spec.served_name(), spec.label, grader_config(spec),
+                      spec.patch.episode_hints)
     try:
         rc = run_harness(spec.mimoagent(), env, a.rows, run_dir, out / f"agent.{spec.label}.log", a.k, a.workers,
                          a.harness_config)

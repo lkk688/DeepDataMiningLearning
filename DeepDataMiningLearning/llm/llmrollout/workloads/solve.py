@@ -21,7 +21,8 @@ from .common import append_jsonl, run_logged
 
 def run(spec, url, out):
     s = spec.solve
-    env = harness_env(spec.root(), url + "/v1", spec.served_name(), spec.label, grader_config(spec))
+    env = harness_env(spec.root(), url + "/v1", spec.served_name(), spec.label, grader_config(spec),
+                      spec.patch.episode_hints)
     cmd = ["uv", "run", "--no-sync", "python", HARNESS / "solve.py", "--rows", s.rows,
            "-c", harness_config(s.harness_config), "--policy", json.dumps(asdict(spec.policy)),
            "--traj-dir", spec.traj_dir(), "--attempts", out / f"attempts_{spec.label}.jsonl",

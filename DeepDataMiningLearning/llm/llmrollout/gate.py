@@ -179,7 +179,9 @@ async def main():
             try:
                 req = json.loads(raw)
                 ep, messages = gate.key(req, request.headers), req.get("messages", [])
-            except ValueError:
+                if ((req.get("custom_params") or {}).get("llmrollout_hints") or {}).get("release"):
+                    ep = None          # an episode's end (memory.KVHints.release), not an episode: never queued
+            except (ValueError, AttributeError):
                 ep = None
         if ep is not None:
             expected = gate.expected(ep, messages)

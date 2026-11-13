@@ -1,0 +1,38 @@
+# KV hints from the harness vs a fixed retention TTL, under KV pressure. Flash-Next on one H200, the rerun policy of
+# configs/flashnext_policy.yaml on its 78 medium problems with 32 at a time: the KV pool (~208K tokens) cannot hold every
+# live episode, and in that run ~90% of the uncached prefill (8.3M of 9.2M tokens) was context recomputed after
+# eviction, not new tokens. The variants differ only in patch.episode_hints:
+#   ttl30  every finished turn's prefix is retained 30 s (SGLANG_EPISODE_KV_TTL), released oldest first
+#   hints  the agent names its episode and when it will be back (1.5x the longest of its last 3 tool gaps + 2 s), and
+#          gives the prefix back at its end; the server keeps one hold per episode, drops it when the episode's next
+#          turn is admitted, and under pressure releases the episode that returns last (sglang_patch, memory.KVHints)
+# Half the problem budget of flashnext_policy, so a variant takes about half as long. Compare cached share, uncached
+# prefill and generated tokens per hour (REPORT.md; the server log's prefill lines).
+#   python -m llmrollout -c llmrollout/configs/flashnext_kv_hints.yaml --site llmrollout/configs/sites/h200_shared.yaml \
+#       server.gpu=6 solve.rows=$PWD/medium78.jsonl
+defaults: [base.yaml]
+name: flashnext_kv_hints
+workloads: [solve]
+server:
+  mtp: 0
+  context_len: 131072
+  max_running: 64
+  mem_fraction: 0.92
+  schedule_policy: lpm
+patch: {branch_slots: true, episode_ttl_s: 30}
+grader: {name: cp_stdio, judges: 16, mode: per_test}
+solve:
+  workers: 32
+  harness_config: harness/configs/cptool-online.yaml
+  traj_dir: ""
+  report_budgets: [16384, 32768, 65536]
+policy:
+  name: rerun
+  problem_budget: 65536
+  attempt_budget: 65536
+  stuck_after_tokens: 24576
+  stuck_lo: 0.5
+  stuck_turns: 3
+variants:
+  - {label: ttl30}
+  - {label: hints, patch: {episode_hints: true}}

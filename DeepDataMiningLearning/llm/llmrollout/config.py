@@ -117,6 +117,9 @@ class PatchSpec:
     episode_ttl_s: int = 0                            # SGLANG_EPISODE_KV_TTL: keep a finished turn's prefix this long (0 = off)
     episode_max_pct: int = 50                         # SGLANG_EPISODE_KV_MAX_PCT: retained share of the KV pool
     episode_min_running: int = 8                      # SGLANG_EPISODE_KV_MIN_RUNNING: below this, retention gives way
+    episode_hints: bool = False                       # SGLANG_EPISODE_KV_HINTS: the harness sends KV hints (episode, when it
+                                                      # is back from its tool, release at its end) and retention follows them
+    episode_max_ttl_s: int = 600                      # SGLANG_EPISODE_KV_MAX_TTL: longest hold a hint may ask for
     skip_decode_lock: bool = False                    # SGLang's own SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK (frees one slot per request)
 
 
@@ -332,6 +335,8 @@ def validate(spec: Spec) -> None:
         raise ValueError("workload agent needs agent.rows (a cptool dataset JSONL)")
     if (spec.patch.branch_slots or spec.patch.episode_ttl_s or spec.patch.skip_decode_lock) and s.engine != "sglang":
         raise ValueError("patch.* applies to SGLang only")
+    if spec.patch.episode_hints and not spec.patch.episode_ttl_s:
+        raise ValueError("patch.episode_hints steers episode retention: it needs patch.episode_ttl_s")
     if spec.patch.episode_ttl_s and s.schedule_policy != "lpm":
         raise ValueError("patch.episode_ttl_s needs server.schedule_policy: lpm (returning episodes first)")
     if "branch" in spec.workloads and not spec.branch.states and not spec.branch.from_agent:

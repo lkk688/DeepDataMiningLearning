@@ -115,7 +115,8 @@ def main():
 
     # hints stay out of requests until the server reads them
     assert KVHints(episode="e1").extra_body() == {}
-    assert KVHints(episode="e1", n_branches=3, send=True).extra_body() == {"llmrollout_hints": {"episode": "e1", "n_branches": 3}}
+    assert KVHints(episode="e1", n_branches=3, send=True).extra_body() == {
+        "custom_params": {"llmrollout_hints": {"episode": "e1", "n_branches": 3}}}
     print("memory: ok")
 
 

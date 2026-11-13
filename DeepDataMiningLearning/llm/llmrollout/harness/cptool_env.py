@@ -482,6 +482,14 @@ def make_budget_agent_class():
             self.side_calls: list = []    # {tag, turn, prompt_tokens, cached_tokens, output_tokens} per side call
             self.notes: str = ""
             self.compressed: list = []    # truncated turns replaced by their summary: {turn, raw_reasoning, summary}
+            # KV hints (memory.KVHints, read by sglang_patch with SGLANG_EPISODE_KV_HINTS): every turn names its episode
+            # and when the episode will be back, from the gaps between a reply and the next request seen so far (tools,
+            # grading); at the end the episode's retained prefix is given back.
+            self.kv_hints = os.environ.get("LLMROLLOUT_KV_HINTS") == "1"
+            self._episode = f"{os.getpid()}-{id(self):x}-{time.time_ns() % 10**9}"
+            self._waits: list = []
+            self._t_reply = None
+            self._main_query = False
             if "fork" in self.tool_registry.list_tools():
                 self.add_action_interceptor(self._fork)
 
@@ -620,6 +628,19 @@ def make_budget_agent_class():
                     prompt = NOTES_OBJ_PROMPT if self.config.notes_style == "objective" else NOTES_PROMPT
                     self.notes = self._side_query(prompt, "notes")
                 self.restore_best()
+                if self.kv_hints:
+                    self._release_kv()
+
+        def _kv_hints(self, **kw) -> dict:
+            return memory.KVHints(episode=self._episode, send=True, **kw).extra_body()["custom_params"]
+
+        def _release_kv(self) -> None:
+            """A one-token request that gives this episode's retained prefix back to the server."""
+            try:
+                self.model.query([{"role": "user", "content": "."}], max_tokens=1,
+                                 extra_body={"custom_params": self._kv_hints(release=True)})
+            except Exception as e:  # noqa: BLE001 - the hold expires on its own
+                self.mark(f"kv release failed: {e}")
 
         def _side_query(self, prompt: str, tag: str) -> str:
             """A side call on the conversation so far plus `prompt` (see NOTES_PROMPT): same tools and settings, so the
@@ -664,6 +685,9 @@ def make_budget_agent_class():
             if c.wall_clock_limit and time.monotonic() - self._t0 >= c.wall_clock_limit:
                 self.harness_events.append("wall_clock_limit")
                 raise LimitsExceeded(f"wall clock limit {c.wall_clock_limit}s reached")
+            if self._t_reply is not None:
+                self._waits.append(time.monotonic() - self._t_reply)
+            self._main_query = True
             if c.history_window > 0 or c.keep_reasoning_last >= 0:
                 # the model sees a reduced view; the full conversation (saved trajectory) gets only the new reply
                 full = self.messages
@@ -674,8 +698,12 @@ def make_budget_agent_class():
                 finally:
                     new = self.messages[n_view:]
                     self.messages = full + new
+                    self._main_query, self._t_reply = False, time.monotonic()
             else:
-                out = self._query_fit()
+                try:
+                    out = self._query_fit()
+                finally:
+                    self._main_query, self._t_reply = False, time.monotonic()
             self._last_out = out_tokens(self.model) - before
             # this call's prompt + output: the context the next call starts from (trunc_summary's threshold)
             self._last_context = ((st.input_tokens if st is not None else 0) - in_before) + self._last_out
@@ -685,6 +713,12 @@ def make_budget_agent_class():
             kw = super().get_model_query_kwargs()
             if getattr(self, "_fit_max_tokens", 0):
                 kw = {**kw, "max_tokens": self._fit_max_tokens}
+            if getattr(self, "kv_hints", False) and self._main_query:   # the rollout's own turns, not side calls
+                w = self._waits[-3:]
+                hints = self._kv_hints(tool_wait_s=round(1.5 * max(w) + 2, 1) if w else 0)
+                body = dict(kw.get("extra_body") or {})
+                body["custom_params"] = {**(body.get("custom_params") or {}), **hints}
+                kw = {**kw, "extra_body": body}
             return kw
 
         def _query_fit(self):
