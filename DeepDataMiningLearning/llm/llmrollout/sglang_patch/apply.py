@@ -23,7 +23,8 @@ flag is set. Unset, SGLang behaves exactly as shipped.
    memory.KVHints): one hold per `episode`, dropped as soon as the episode's next request is admitted (that request
    locks the prefix itself); held `tool_wait_s` seconds (at most SGLANG_EPISODE_KV_MAX_TTL) instead of the TTL; none
    after a `final` request; `release` gives the episode's hold back. Under pressure the hold whose episode returns
-   last goes first (Belady), instead of the oldest.
+   last goes first (Belady), instead of the oldest. Once the episode's next request is queued its hold stays until
+   that request is admitted (the scheduler queue, not the tool, is most of the wait when the KV pool is full).
 
 Run it with the python of the environment to patch:
   $SGLANG_VENV/bin/python -I apply.py [--revert]      # edits sglang in place; originals kept as *.orig
@@ -83,7 +84,9 @@ EDITS = {
         "# `episode` (its next request, once admitted, holds the prefix itself), held `tool_wait_s` seconds\n"
         "# (at most SGLANG_EPISODE_KV_MAX_TTL), none after a `final` request, and `release` gives the\n"
         "# episode's hold back; under pressure the hold whose episode returns last goes first (Belady).\n"
-        "_EPISODE_LOCKS: list = []  # (expiry, lock, tokens, episode), soonest expiry first\n"
+        "# Once the episode's next request is queued its hold no longer expires: a full queue can keep it\n"
+        "# waiting far longer than the tool ran, and it is the next to need the prefix.\n"
+        "_EPISODE_LOCKS: list = []  # (due, lock, tokens, episode, deadline), soonest due first\n"
         "\n"
         "\n"
         "def _episode_log(event: str, episode, tokens: int, ttl: float = 0.0) -> None:\n"
@@ -99,7 +102,7 @@ EDITS = {
         "\n"
         "\n"
         "def _episode_release(tree_cache, i: int, event: str = \"expire\") -> None:\n"
-        "    _, lock, tokens, episode = _EPISODE_LOCKS.pop(i)\n"
+        "    _, lock, tokens, episode, _ = _EPISODE_LOCKS.pop(i)\n"
         "    tree_cache.unlock(lock)\n"
         "    _episode_log(event, episode, tokens)\n"
         "\n"
@@ -125,8 +128,9 @@ EDITS = {
         "    import time\n"
         "\n"
         "    now = time.monotonic()\n"
-        "    while _EPISODE_LOCKS and _EPISODE_LOCKS[0][0] <= now:\n"
-        "        _episode_release(tree_cache, 0)\n"
+        "    for i in range(len(_EPISODE_LOCKS) - 1, -1, -1):\n"
+        "        if _EPISODE_LOCKS[i][4] <= now:\n"
+        "            _episode_release(tree_cache, i)\n"
         "\n"
         "\n"
         "def episode_kv_release_one(tree_cache) -> bool:\n"
@@ -137,6 +141,23 @@ EDITS = {
         "    # Without hints every hold has the same TTL, so the oldest goes; with them, the latest return.\n"
         "    _episode_release(tree_cache, -1 if envs.SGLANG_EPISODE_KV_HINTS.get() else 0, \"give\")\n"
         "    return True\n"
+        "\n"
+        "\n"
+        "def episode_kv_arrive(req) -> None:\n"
+        "    \"\"\"The episode's next request is queued: keep its hold until that request is admitted (at most\n"
+        "    SGLANG_EPISODE_KV_MAX_TTL), and give it back last under pressure, since its episode is back.\"\"\"\n"
+        "    import time\n"
+        "\n"
+        "    from sglang.srt.environ import envs\n"
+        "\n"
+        "    episode = _episode_hints(req).get(\"episode\")\n"
+        "    for i, held in enumerate(_EPISODE_LOCKS if episode else []):\n"
+        "        if held[3] == episode:\n"
+        "            _, lock, tokens, _, _ = _EPISODE_LOCKS.pop(i)\n"
+        "            deadline = time.monotonic() + envs.SGLANG_EPISODE_KV_MAX_TTL.get()\n"
+        "            _EPISODE_LOCKS.insert(0, (0.0, lock, tokens, episode, deadline))\n"
+        "            _episode_log(\"back\", episode, tokens)\n"
+        "            return\n"
         "\n"
         "\n"
         "def episode_kv_resume(req, tree_cache) -> None:\n"
@@ -174,7 +195,7 @@ EDITS = {
         "    max_locks = mamba_pool.size // 2 if mamba_pool is not None else 1 << 30\n"
         "    expiry = time.monotonic() + ttl\n"
         "    i = bisect.bisect_right([held[0] for held in _EPISODE_LOCKS], expiry)\n"
-        "    _EPISODE_LOCKS.insert(i, (expiry, req.lock, tokens, episode))\n"
+        "    _EPISODE_LOCKS.insert(i, (expiry, req.lock, tokens, episode, expiry))\n"
         "    _episode_log(\"hold\", episode, tokens, ttl)\n"
         "    while _EPISODE_LOCKS and (\n"
         "        sum(held[2] for held in _EPISODE_LOCKS) > max_tokens\n"
@@ -239,6 +260,17 @@ EDITS = {
         "                EvictParams(num_tokens=0, mamba_num=needed - allocator.schedulable_available_size())\n"
         "            )\n"
         "    return allocator.schedulable_available_size() >= needed\n")],
+    "managers/scheduler.py": [(
+        "            self._prefetch_kvcache(req)\n"
+        "            self.waiting_queue.append(req)\n"
+        "            req.time_stats.set_wait_queue_entry_time()\n",
+        "            self._prefetch_kvcache(req)\n"
+        "            self.waiting_queue.append(req)\n"
+        "            # Episode KV retention (agentrl patch): the episode is back, keep its prefix until admission.\n"
+        "            from sglang.srt.mem_cache.common import episode_kv_arrive\n"
+        "\n"
+        "            episode_kv_arrive(req)\n"
+        "            req.time_stats.set_wait_queue_entry_time()\n")],
     "managers/schedule_policy.py": [(
         "from sglang.srt.mem_cache.common import match_kv_cache, touch_waiting_prefix\n",
         "from sglang.srt.mem_cache.common import (\n"
