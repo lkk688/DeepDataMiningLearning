@@ -11,6 +11,8 @@ instance they came from, so a retry of the same instance can be shown nothing fr
             it evicts the oldest episodes in one chunk, down to evict_to of the budget, so the prefix changes rarely.
             A beginning every episode's first query shares (a task brief) is shown once, in the system message.
             Routed CL's strongest single system on related streams; it carries solutions, so transfers_solutions=True.
+            answers=False leaves each episode's final answer out (a note in its place), for environments that never
+            say whether an answer was right: an earlier wrong answer, shown verbatim, is copied as if confirmed.
   state     StateMemory: the current state of one environment that later tasks keep observing (inventories,
             measurements, estimates with their evidence), rewritten by a side call after every episode
             (prompts.STATE_PROMPT); the newest version is shown.
@@ -104,9 +106,9 @@ class ICLHistory(MemorySystem):
                    "outcomes help.")
     transfers_solutions = True
 
-    def __init__(self, max_tokens: int = 24000, evict_to: float = 0.5):
+    def __init__(self, max_tokens: int = 24000, evict_to: float = 0.5, answers: bool = True):
         super().__init__()
-        self.max_tokens, self.evict_to = max_tokens, evict_to
+        self.max_tokens, self.evict_to, self.answers = max_tokens, evict_to, answers
         self.first = 0                   # episodes before this one were evicted; it only moves forward
         self.brief = None                # what every first query begins with, fixed once two episodes exist
 
@@ -116,6 +118,9 @@ class ICLHistory(MemorySystem):
         if not turns:                                # the whole visible episode, or its task, answer and feedback
             turns = [{"role": "user", "content": record.task}, {"role": "assistant", "content": record.final}] + (
                 [{"role": "user", "content": f"FEEDBACK: {record.feedback}"}] if record.feedback else [])
+        last = max((i for i, t in enumerate(turns) if t["role"] == "assistant"), default=None)
+        if not self.answers and last is not None:
+            turns[last] = {"role": "assistant", "content": prompts.ANSWER_OMITTED}
         self.entries.append(Entry(record.instance_id, self._as_text(turns), turns))
         if self.brief is None and len(self.entries) == 2:
             self.brief = shared_prefix([e.turns[0]["content"] for e in self.entries])

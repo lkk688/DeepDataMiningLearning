@@ -24,6 +24,12 @@ STATE_PROMPT = ("This episode is over. The next episode on this environment will
                 "many times seen, when last seen), and keep entries not observed this time unless the evidence says they "
                 "are gone. Group related entries, at most 60 lines. Do not describe your approach or give advice.")
 
+# In place of an earlier episode's final answer when the environment never scores answers (ICLHistory answers=False).
+# Measured (CL-Bench cohort_studies, 2026-11-11): one run's first estimates were far off, and each later study, seeing
+# them verbatim, reused them as "well-calibrated"; that run lost 4.5 bits against about 0 for the others.
+ANSWER_OMITTED = ("(The final answer of this episode is not shown. The environment did not say whether it was right, so "
+                  "rely on the observations above, not on earlier answers.)")
+
 # During a long task, at a phase boundary or before compaction: progress so far (ProgressLog)
 PROGRESS_PROMPT = ("Pause and record progress, without continuing the task. List what has been completed and checked so "
                    "far: steps done, files written and what they hold, checks that passed and how they were run. One item "

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 
-from . import EpisodeRecord, KVHints, MemoryManager, Router, SideCaller
+from . import EpisodeRecord, KVHints, MemoryManager, Router, SideCaller, prompts
 from .router import parse
 from .systems import SYSTEMS
 
@@ -78,6 +78,14 @@ def main():
         m6.begin_context(f"n{i}", "t")
         firsts.append(m6.clusters[0].system.first)
     assert firsts == sorted(firsts) and len(set(firsts)) < len(firsts) // 2 and max(firsts) > 0
+    # icl without answers: each episode's final answer is replaced by a note, its observations kept
+    m9 = MemoryManager(default_system="icl", system_kwargs={"icl": {"answers": False}})
+    m9.end(EpisodeRecord("c1", "t", messages=[{"role": "user", "content": "study 1"}, {"role": "assistant", "content": "query db"},
+                                              {"role": "user", "content": "rows: 12"}, {"role": "assistant", "content": "S12=0.91"},
+                                              {"role": "user", "content": "FEEDBACK: submitted"}]))
+    c9 = m9.begin_context("c2", "t")
+    assert [t["content"] for t in c9.turns][:3] == ["study 1", "query db", "rows: 12"]
+    assert "S12=0.91" not in str(c9.turns) and c9.turns[3]["content"] == prompts.ANSWER_OMITTED
 
     # state: rewritten after every episode, the newest shown, never an instance's own; a failed write keeps the last
     m7 = MemoryManager(default_system="state")

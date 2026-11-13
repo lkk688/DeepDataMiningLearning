@@ -15,6 +15,8 @@ by tools/clbench_install.sh). Run with a local OpenAI-compatible server:
     HOSTED_VLLM_API_BASE=http://127.0.0.1:30090/v1 clbench run exploitable_poker --schedule quick_test \
         --system llmrollout_memory --system.model hosted_vllm/Qwen3.8-Flash-Next --system.router true
 
+--system.icl-answers false leaves earlier episodes' final answers out of icl (tasks that never score answers).
+
 Side-call tokens are not CL-Bench usage events (they bypass LiteLLM); they are in the run artifacts (side_calls).
 """
 from __future__ import annotations
@@ -41,13 +43,14 @@ class MemorySystemMixin:
 
     def __init__(self, model: str = "hosted_vllm/Qwen3.8-Flash-Next", api_base: str = "", served_model: str = "",
                  router=True, default_system: str = "facts", same_instance: str = "exclude",
-                 system_prompt: str = "", name: str = "llmrollout_memory", icl_max_tokens: int = 100000):
+                 system_prompt: str = "", name: str = "llmrollout_memory", icl_max_tokens: int = 100000,
+                 icl_answers=True):
         super().__init__()
         self._name, self.model, self.system_prompt = name, model, system_prompt
         self.base_url = api_base or os.environ.get("HOSTED_VLLM_API_BASE") or os.environ.get("OPENAI_API_BASE", "")
         self.served_model = served_model or model.split("/", 1)[-1]
         self.config = {"router": _flag(router), "default_system": default_system, "same_instance": same_instance,
-                       "icl_max_tokens": int(icl_max_tokens)}
+                       "icl_max_tokens": int(icl_max_tokens), "icl_answers": _flag(icl_answers)}
         self.side_calls: list[dict] = []
         self.reset()
 
@@ -65,7 +68,7 @@ class MemorySystemMixin:
         self.query = self._query()
         self.mem = MemoryManager(router=Router(self.query, SYSTEMS, c["default_system"]) if c["router"] else None,
                                  default_system=c["default_system"], same_instance=c["same_instance"],
-                                 system_kwargs={"icl": {"max_tokens": c["icl_max_tokens"]}})
+                                 system_kwargs={"icl": {"max_tokens": c["icl_max_tokens"], "answers": c["icl_answers"]}})
         self.episode, self.instance, self.task, self.memory_text, self.strip, self.start = [], None, "", "", "", 0
         self.memory_turns = 0
 
