@@ -15,7 +15,8 @@ instance they came from, so a retry of the same instance can be shown nothing fr
             say whether an answer was right: an earlier wrong answer, shown verbatim, is copied as if confirmed.
   state     StateMemory: the current state of one environment that later tasks keep observing (inventories,
             measurements, estimates with their evidence), rewritten by a side call after every episode
-            (prompts.STATE_PROMPT); the newest version is shown.
+            (prompts.STATE_PROMPT); the newest version is shown. answers=False asks it to leave the episode's final
+            answer out (prompts.STATE_NO_ANSWERS), as icl's answers=False does.
   facts     FactMemory: environment facts written by a side call on the finished episode (prompts.FACTS_PROMPT), no
             observations, approaches or verdicts; append-only, near-duplicates dropped.
   progress  ProgressLog: progress of one long task (prompts.PROGRESS_PROMPT), for resuming it after compaction or
@@ -171,10 +172,15 @@ class StateMemory(MemorySystem):
                    "fold in that episode's observations and feedback. Choose when a sequence of tasks observes the same "
                    "environment and what was observed in one task must be carried forward to the next.")
 
+    def __init__(self, answers: bool = True):
+        super().__init__()
+        self.answers = answers
+
     def update(self, record):
         if record.side is None:
             return
-        res = record.side.ask(record.messages, prompts.STATE_PROMPT, tag="state", max_tokens=3072)
+        prompt = prompts.STATE_PROMPT + ("" if self.answers else prompts.STATE_NO_ANSWERS)
+        res = record.side.ask(record.messages, prompt, tag="state", max_tokens=3072)
         if res.text.strip():                         # a failed write keeps the previous state
             self.entries.append(Entry(record.instance_id, res.text.strip()))
 

@@ -24,6 +24,12 @@ STATE_PROMPT = ("This episode is over. The next episode on this environment will
                 "many times seen, when last seen), and keep entries not observed this time unless the evidence says they "
                 "are gone. Group related entries, at most 60 lines. Do not describe your approach or give advice.")
 
+# Added to STATE_PROMPT when the environment never scores answers (StateMemory answers=False). Measured (tallybench
+# nonv50, 2026-11-15): the state written after a task kept "ANSWER GIVEN: 4" and "Task verdict: answered - ANSWER: 32.6",
+# and the next task on related data was shown them as established results.
+STATE_NO_ANSWERS = (" Leave out the final answer this episode gave and any verdict on it: nobody has checked it, and later "
+                    "episodes ask different questions.")
+
 # In place of an earlier episode's final answer when the environment never scores answers (ICLHistory answers=False).
 # Measured (CL-Bench cohort_studies, 2026-11-11): one run's first estimates were far off, and each later study, seeing
 # them verbatim, reused them as "well-calibrated"; that run lost 4.5 bits against about 0 for the others.

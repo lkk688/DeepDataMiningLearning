@@ -139,8 +139,16 @@ def run_with_memory(spec, url: str, bench: dict, goals: dict, ids: list, bench_o
             f.write(f"[memory] {task}: rc {rc}, prefix {len(prefix)} chars, {n} rollouts written back\n")
         return rc
 
+    # with groups (memory `group`), the first task of every group goes first, then the second of each, ...: in id order
+    # a group's tasks start together, before any of them has written memory (nonv50, 2026-11-15: 11-14 of the 48
+    # tasks with an earlier sibling started with that sibling's memory)
+    seen, rank = {}, {}
+    for x in ids:
+        g = mem.group_of(x)
+        rank[x], seen[g] = seen.get(g, 0), seen.get(g, 0) + 1
+    order = sorted(ids, key=rank.get)                 # stable: id order within a rank; no groups: ids unchanged
     with ThreadPoolExecutor(t.npar) as pool:
-        rcs = list(pool.map(one, ids))
+        rcs = list(pool.map(one, order))
     mem.save(bench_out / "memory.json")
     return max(rcs, default=0)
 

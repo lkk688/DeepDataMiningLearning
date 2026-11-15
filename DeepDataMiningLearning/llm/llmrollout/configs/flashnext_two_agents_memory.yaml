@@ -1,14 +1,17 @@
 # The memory module under both harnesses on the same tasks (memory/adapters/tallybench.py through workload tbagent):
 # each task starts with its memory cluster's text as its goal prefix, and its rollouts update that cluster when it ends.
-# The router picks a system per cluster (facts, state, progress or icl); icl leaves earlier answers out, since the
-# agent never sees the judge's verdict. Compare with flashnext_two_agents.yaml (the same tasks without memory) on pass
-# rate and on solved per GPU-hour: memory text takes KV, so it costs concurrency.
+# One cluster per capsule (group: a task id minus its -q<n>, BixBench's questions on one dataset), the router picking its
+# system (facts, state, progress or icl); the first question of every capsule runs first. Neither icl nor state keeps
+# an earlier answer (icl_answers false), since the agent never sees the judge's verdict. v1 (2026-11-15) routed on the
+# question text alone and mixed datasets in 6 of 22 clusters (results in flashnext_two_agents_memory/). Compare with
+# flashnext_two_agents.yaml (the same tasks without memory) on pass rate and on solved per GPU-hour: memory text takes
+# KV, so it costs concurrency.
 #   bash -ic "python -m llmrollout -c llmrollout/configs/flashnext_two_agents_memory.yaml \
 #       --site llmrollout/configs/sites/h200_shared.yaml server.gpu=6"
 defaults: [flashnext_two_agents.yaml]
-name: flashnext_two_agents_memory
+name: flashnext_two_agents_memory_v2
 tbagent:
-  memory: {router: true, icl_answers: false}
+  memory: {router: true, icl_answers: false, group: "-q\\d+$"}
 variants:
   - {label: batchagent_mem, tbagent: {harness: batchagent}}
   - {label: mimoagent_mem, tbagent: {harness: mimoagent, mimo_agent: default}}

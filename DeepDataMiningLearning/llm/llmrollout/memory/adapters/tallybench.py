@@ -4,19 +4,26 @@ batchagent or mimoagent, without changing either. Memory text enters as the task
 the first thing after the harness's system prompt and the episode stays append-only. Episodes of one cluster begin with
 the same system prompt and memory text, which the server's prefix cache shares.
 
-    mem = TBMemory(url, model, router=True)
+    mem = TBMemory(url, model, router=True, group=r"-q\\d+$")  # group: task id minus this pattern = one dataset
     prefix = mem.prefix(task_id, goal)                     # '' until a cluster has entries
     ... agentic_eval --only task_id -k K --goal-prefix-map {task_id: prefix} ...
     mem.finish(task_id, goal, prefix, session_dirs)        # one EpisodeRecord per rollout
 
 A rollout is read back from its session's rl_trajectory.jsonl (both harnesses write BatchAgent's trajectory.v2 names).
 The messages are flattened to plain chat for side calls (BatchAgent returns tool output as user messages and keeps tool
-calls in its own string form), and the memory prefix is cut from the goal so memory never nests. No feedback reaches the
-memory: the judge's verdict is hidden from the agent, so memory holds only what the agent saw.
+calls in its own string form). For icl the memory prefix is cut from the goal so earlier episodes never nest; the other
+systems see it, since state is rewritten from the state the episode began with. No feedback reaches the memory: the
+judge's verdict is hidden from the agent, so memory holds only what the agent saw, and with answers=False neither icl nor
+state keeps the answer an earlier task gave.
+
+`group` (a regex) makes tasks whose ids differ only in the matched suffix (BixBench's questions on one capsule, bix-10-q3
+and bix-10-q7) share one cluster, instead of the router joining tasks by their question text: routed that way on nonv50
+(2026-11-15), 6 of 22 clusters mixed datasets, and a task could start from another dataset's numbers.
 """
 from __future__ import annotations
 
 import json
+import re
 import threading
 from pathlib import Path
 
@@ -71,29 +78,35 @@ def read_rollout(session_dir: Path) -> tuple[list, str]:
 class TBMemory:
     def __init__(self, base_url: str, model: str, router: bool = True, default_system: str = "facts",
                  same_instance: str = "exclude", icl_max_tokens: int = 24000, icl_answers: bool = False,
-                 side_max_tokens: int = 2048):
+                 side_max_tokens: int = 2048, group: str = ""):
         import openai
         self.query = openai_query(openai.OpenAI(base_url=base_url, api_key="none"), model)
         self.mem = MemoryManager(router=Router(self.query, SYSTEMS, default_system) if router else None,
                                  default_system=default_system, same_instance=same_instance,
-                                 system_kwargs={"icl": {"max_tokens": icl_max_tokens, "answers": icl_answers}})
-        self.side_max_tokens, self.side_calls = side_max_tokens, []
+                                 system_kwargs={"icl": {"max_tokens": icl_max_tokens, "answers": icl_answers},
+                                                "state": {"answers": icl_answers}})
+        self.side_max_tokens, self.side_calls, self.group = side_max_tokens, [], group
         self.lock = threading.Lock()              # tasks run in parallel; the memory is updated one at a time
+
+    def group_of(self, task_id: str) -> str | None:
+        return re.sub(self.group, "", task_id) if self.group else None
 
     def prefix(self, task_id: str, goal: str) -> str:
         with self.lock:
-            text = self.mem.begin(task_id, goal)
+            text = self.mem.begin(task_id, goal, self.group_of(task_id))
         return HEADER + text.strip() + "\n\n---\n\n" if text.strip() else ""
 
     def finish(self, task_id: str, goal: str, prefix: str, session_dirs: list) -> int:
         """Update the task's cluster with each rollout that left a trajectory; returns how many did."""
         done = 0
+        with self.lock:
+            icl = self.mem.cluster_of(task_id, goal).system.name == "icl"
         for sess in session_dirs:
             messages, final = read_rollout(sess)
             if not messages:
                 continue
             chat = flatten(messages)
-            if prefix:
+            if prefix and icl:
                 for m in chat:
                     if m["role"] == "user" and prefix in m["content"]:
                         m["content"] = m["content"].replace(prefix, "", 1)
