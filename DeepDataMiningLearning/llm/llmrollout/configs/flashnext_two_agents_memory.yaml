@@ -1,0 +1,14 @@
+# The memory module under both harnesses on the same tasks (memory/adapters/tallybench.py through workload tbagent):
+# each task starts with its memory cluster's text as its goal prefix, and its rollouts update that cluster when it ends.
+# The router picks a system per cluster (facts, state, progress or icl); icl leaves earlier answers out, since the
+# agent never sees the judge's verdict. Compare with flashnext_two_agents.yaml (the same tasks without memory) on pass
+# rate and on solved per GPU-hour: memory text takes KV, so it costs concurrency.
+#   bash -ic "python -m llmrollout -c llmrollout/configs/flashnext_two_agents_memory.yaml \
+#       --site llmrollout/configs/sites/h200_shared.yaml server.gpu=6"
+defaults: [flashnext_two_agents.yaml]
+name: flashnext_two_agents_memory
+tbagent:
+  memory: {router: true, icl_answers: false}
+variants:
+  - {label: batchagent_mem, tbagent: {harness: batchagent}}
+  - {label: mimoagent_mem, tbagent: {harness: mimoagent, mimo_agent: default}}

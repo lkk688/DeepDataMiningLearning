@@ -9,3 +9,9 @@ paths:
   vllm_image: vllm/vllm-openai:v0.32.0
 server:
   docker: {gpus: uuid}                       # vLLM container: --gpus device=<uuid of server.gpu>, port on 127.0.0.1
+tbagent:                                     # workload tbagent: our copy of tallybench's release, the datasets' roots
+  release: /data0/Developer/agentrl/batchagent_v61
+  data_env:
+    TB_BIXBENCH_ROOT: /data0/Developer/bixbench
+    BIOMNI_EVAL1_PARQUET: /data0/Developer/biomni_eval1/biomni_eval1.parquet
+    BIOMNI_DIR: /data0/Developer/Others/Biomni

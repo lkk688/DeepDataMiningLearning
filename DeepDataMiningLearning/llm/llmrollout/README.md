@@ -41,7 +41,7 @@ memory split between KV and slots that suits branches (many slots) is wrong for 
 | `configs/sites/` | What depends on the machine: paths, the vLLM image, docker options, start-up hooks. `h200_shared.yaml` (a shared 8x H200 server), `jetson_thor.yaml` (a Jetson AGX Thor). |
 | `run.py` | The entry point (`python -m llmrollout`): for each variant, start the server, run the workloads, stop; then write `REPORT.md`. |
 | `servers/` | `sglang.py` (TP=1 from its venv, patch flags in its environment) and `vllm.py` (docker). |
-| `workloads/` | `sweep.py` (independent prompts and branches of one context), `passk.py` (verified pass@k), `agent.py` (multi-turn harness), `branch.py` (continuations from failure states), `solve.py` (every problem within a token budget under a rollout policy). |
+| `workloads/` | `sweep.py` (independent prompts and branches of one context), `passk.py` (verified pass@k), `agent.py` (multi-turn harness), `branch.py` (continuations from failure states), `solve.py` (every problem within a token budget under a rollout policy), `tbagent.py` (tallybench's agentic benchmarks from a copy of its BatchAgent release, under the batchagent or the mimoagent harness, optionally with the memory module). |
 | `gate.py` | Episode admission gate: an HTTP proxy that bounds live agent episodes, AIMD on the prefix-cache hit rate. |
 | `summarize.py` | One table per output folder: server capacity, sweep, pass@k, agent, branch and solve runs. |
 | `report.py` | `REPORT.md` of an output folder, written by every run: dates, git commit, host, command, the config and what differs between variants, the results (for `solve`: P(solved within T) per policy and paired differences with bootstrap intervals). |
@@ -93,7 +93,7 @@ Main sections:
 - **`server`**: engine, GPU, port, MTP, concurrency, memory split, extra flags, `pre_start` hooks, `docker` options
   (GPU by UUID or `all`, runtime, host network, mounts).
 - **`patch`**: flags for `sglang_patch`.
-- **`sweep`**, **`passk`**, **`agent`**, **`branch`**, **`solve`**: the workloads.
+- **`sweep`**, **`passk`**, **`agent`**, **`branch`**, **`solve`**, **`tbagent`**: the workloads.
 - **`grader`**: how answers are scored (`cp_stdio` | `cp_remote` | `cp_ioi`), passed to the harness.
 - **`policy`**: the rollout policy of the `solve` workload (`rerun` | `restart_at_stuck` | `branch_at_stuck`) and its
   token budgets. Comparing policies is a list of variants that differ only in `policy.name`

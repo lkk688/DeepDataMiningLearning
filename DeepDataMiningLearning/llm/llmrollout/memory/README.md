@@ -1,9 +1,9 @@
 # memory: long-horizon memory, designed with the inference server
 
-A memory layer that does not depend on the harness: mimoagent uses it now (`adapters/mimoagent.py`), BatchAgent and a
-CL-Bench system come next. It follows two sets of measurements on Flash-Next / SGLang (2026-11-08, `llmrollout`
-experiments `flashnext_policy`, `flashnext_notes_obj_smoke`, value map) and the routing idea of
-[Routed Continual Learning](https://arxiv.org/abs/2610.38796).
+A memory layer that does not depend on the harness: mimoagent uses it (`adapters/mimoagent.py`), and so do CL-Bench
+(`adapters/clbench.py`) and both harnesses on tallybench's benchmarks (`adapters/tallybench.py`). It follows two sets
+of measurements on Flash-Next / SGLang (2026-11-08, `llmrollout` experiments `flashnext_policy`,
+`flashnext_notes_obj_smoke`, value map) and the routing idea of [Routed Continual Learning](https://arxiv.org/abs/2610.38796).
 
 ## What the measurements say
 
@@ -27,7 +27,7 @@ experiments `flashnext_policy`, `flashnext_notes_obj_smoke`, value map) and the 
 | `router.py` | `Router`: one call per instance picks a cluster or creates one with a system (Routed CL) |
 | `manager.py` | `MemoryManager`: clusters, routing, the same-instance rule, memory once at episode start (`begin` text, `begin_context` text + turns) |
 | `hints.py` | `KVHints`: episode, branch point, tool wait, end of episode, shared memory cluster, sent in `custom_params`; `sglang_patch` (`SGLANG_EPISODE_KV_HINTS`) reads episode, tool wait, final and release, the harness sends them with `patch.episode_hints` |
-| `adapters/` | `mimoagent.py`: side calls through a mimoagent agent's own client; `clbench.py`: the memory module as a Continual Learning Bench system (`tools/clbench_install.sh` installs its shim) |
+| `adapters/` | `mimoagent.py`: side calls through a mimoagent agent's own client; `clbench.py`: the memory module as a Continual Learning Bench system (`tools/clbench_install.sh` installs its shim); `tallybench.py`: memory for tallybench's benchmarks under batchagent or mimoagent (workload `tbagent`), as the task's goal prefix, written back from each rollout's trajectory |
 
 ## Use
 

@@ -5,6 +5,7 @@ run against it, and the variants to compare.
     workloads : sweep (independent prompts and branches of one shared context) | passk | agent (multi-turn harness)
                 | branch (m continuations of each failure state of earlier agent episodes)
                 | solve (every problem solved within a token budget under a rollout `policy`)
+                | tbagent (tallybench's agentic benchmarks under the batchagent or the mimoagent harness)
     grader    : how an answer is scored (graders/: cp_stdio | cp_remote | cp_ioi), for every harness workload
 
 An experiment file lists `variants`, each a label plus the keys it changes; every variant is resolved, validated and
@@ -24,7 +25,7 @@ from pathlib import Path
 from .yamlcfg import deep_merge, from_dict, load_yaml_with_defaults, parse_overrides, save_config, to_dict  # noqa: F401
 
 ENGINES = ("sglang", "vllm")
-WORKLOADS = ("sweep", "passk", "agent", "branch", "solve")
+WORKLOADS = ("sweep", "passk", "agent", "branch", "solve", "tbagent")
 PKG = Path(__file__).resolve().parent
 
 # model presets: default checkpoint folder (under paths.models), served name, and the server flags the model needs
@@ -234,6 +235,29 @@ class SolveSpec:
 
 
 @dataclass
+class TBAgentSpec:
+    """workload tbagent (workloads/tbagent.py): tallybench's agentic benchmarks from a copy of its BatchAgent release,
+    one process per task, under either harness. Only for system research: never train or tune a model on them."""
+    release: str = ""                                 # copy of tallybench's batchagent_core release ("" = <root>/batchagent_v61)
+    harness: str = "batchagent"                       # batchagent | mimoagent (agentic_eval --harness)
+    harness_profile: str = "tallybench_eval_v6"       # batchagent: profile in the release's BatchAgent/profiles/
+    harness_set: list = field(default_factory=list)   # batchagent: "section.key=value" profile overrides (a new condition)
+    mimo_agent: str = "default"                       # mimoagent: default | bashonly-agent | mimocode-agent | ...
+    mimo_max_tokens: int = 8192                       # mimoagent: per-turn max_tokens (BatchAgent sends none)
+    benches: list = field(default_factory=list)       # [{name, dataset, k, max_turns, judge, n | per | ids, args}]
+    npar: int = 8                                     # tasks at a time: size it to the KV pool (~208K / mean context)
+    image: str = "biomnibench-sandbox:v5"             # sandbox image
+    temperature: float = 1.0
+    stream_idle_s: int = 240                          # AGENT_LLM_STREAM_IDLE_TIMEOUT_S (= BatchAgent's HTTP read timeout)
+    judge_base_url: str = "https://api.minimaxi.com/v1"
+    judge_model: str = "MiniMax-M3"
+    judge_key_env: str = "MINIMAX_API_KEY"            # read from the environment, never from a file or the command line
+    data_env: dict = field(default_factory=dict)      # dataset roots (TB_BIXBENCH_ROOT, BIOMNI_EVAL1_PARQUET, ...): site file
+    memory: dict = field(default_factory=dict)        # {} = off; else TBMemory kwargs (memory/adapters/tallybench.py):
+                                                      # router, default_system, icl_answers, icl_max_tokens, ...
+
+
+@dataclass
 class Spec:
     name: str = "rollout"
     label: str = ""                                   # the variant; set from `variants` ("" = name)
@@ -251,6 +275,7 @@ class Spec:
     grader: GraderSpec = field(default_factory=GraderSpec)
     policy: PolicySpec = field(default_factory=PolicySpec)
     solve: SolveSpec = field(default_factory=SolveSpec)
+    tbagent: TBAgentSpec = field(default_factory=TBAgentSpec)
 
     # ---- resolved paths and names
     def root(self) -> Path:
@@ -358,6 +383,12 @@ def validate(spec: Spec) -> None:
         raise ValueError(f"policy.name {spec.policy.name!r} not in {pol.POLICIES}")
     if "solve" in spec.workloads and not spec.solve.rows:
         raise ValueError("workload solve needs solve.rows (a dataset JSONL)")
+    if "tbagent" in spec.workloads:
+        t = spec.tbagent
+        if t.harness not in ("batchagent", "mimoagent"):
+            raise ValueError("tbagent.harness is batchagent | mimoagent")
+        if not t.benches or any(not {"name", "dataset"} <= set(b) for b in t.benches):
+            raise ValueError("workload tbagent needs tbagent.benches, each with a name and a dataset")
 
 
 def load_specs(path: str, overrides: list[str] | None = None, site: str | None = None) -> list[Spec]:

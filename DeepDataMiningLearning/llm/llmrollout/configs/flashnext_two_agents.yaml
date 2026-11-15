@@ -1,0 +1,26 @@
+# Two agent harnesses on the same tasks: tallybench's BatchAgent (v6.1, profile tallybench_eval_v6) and mimoagent,
+# both on Flash-Next on one H200, through workload tbagent (a copy of tallybench's release runs scripts/agentic_eval.py
+# once per task). The task, workspace, sandbox, judge and temperature are the dataset's; only the harness differs.
+# Dev set: BixBench non-V50 (71 questions on 26 capsules that V50 does not use, judged like V50); tallybench keeps V50
+# and Eval1 as test sets. Its tasks and trajectories are for system research only, never for training or tuning.
+# 8 tasks at a time per server: the KV budget (~208K tokens / ~28K context, the 11-14 concurrency sweep).
+#   bash -ic "python -m llmrollout -c llmrollout/configs/flashnext_two_agents.yaml \
+#       --site llmrollout/configs/sites/h200_shared.yaml server.gpu=6"        # bash -ic: the judge key
+# Smoke first: tbagent.benches.0.n=2 tbagent.benches.0.k=1
+defaults: [base.yaml]
+name: flashnext_two_agents
+workloads: [tbagent]
+server:
+  port: 30096
+  context_len: 131072
+  max_running: 64
+  mem_fraction: 0.92
+  schedule_policy: lpm
+patch: {branch_slots: true, episode_ttl_s: 30}
+tbagent:
+  npar: 8
+  benches:
+    - {name: nonv50, dataset: bixbench_nonv50, k: 2, max_turns: 40, judge: true, args: [--container-mem, 32g]}
+variants:
+  - {label: batchagent, tbagent: {harness: batchagent}}
+  - {label: mimoagent, tbagent: {harness: mimoagent, mimo_agent: default}}
