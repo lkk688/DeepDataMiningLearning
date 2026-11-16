@@ -36,10 +36,11 @@ def release(spec) -> Path:
 
 
 def tb_env(spec, url: str) -> dict:
-    """agentic_eval's environment: the release on the import path, the dataset roots (`tbagent.data_env`), the model
-    endpoint's key variable, the client python first on PATH (run_per_task.sh calls python3)."""
+    """agentic_eval's environment: the release on the import path, the dataset roots (`tbagent.data_env`), the
+    harness switches (`tbagent.harness_env`), the model endpoint's key variable, the client python first on PATH
+    (run_per_task.sh calls python3)."""
     rel, py = release(spec), Path(client_python(spec))
-    return {**os.environ, **{k: str(v) for k, v in spec.tbagent.data_env.items()},
+    return {**os.environ, **{k: str(v) for k, v in {**spec.tbagent.data_env, **spec.tbagent.harness_env}.items()},
             "BATCHAGENT_ROOT": str(rel), "PYTHONPATH": f"{rel / 'BatchAgent'}:{rel}",
             "TB_FLASH_KEY": "EMPTY", "AGENT_LLM_STREAM_IDLE_TIMEOUT_S": str(spec.tbagent.stream_idle_s),
             "TB_MIMO_PYTHON": str(spec.mimoagent() / ".venv/bin/python"),

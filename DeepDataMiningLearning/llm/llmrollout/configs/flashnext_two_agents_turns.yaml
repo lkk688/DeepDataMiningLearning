@@ -1,0 +1,18 @@
+# Quick iteration on the two harnesses' turns (nonv50, 71 tasks x k=1, no memory), against the k=0 rollouts of
+# flashnext_two_agents.yaml. Both switches live in our copy of the BatchAgent v6.1 release:
+#   mimo_budget    mimoagent with a turn budget: notices at 10 and 3 turns left, and at the limit one more request
+#                  without tools for the answer (tallybench/harness/_mimo_worker.py). nonv50: 15 of 142 rollouts
+#                  ran the 40 turns out without an answer, 0 solved, 28% of all rollout time.
+#   ba_reasoning   BatchAgent with each turn's reasoning kept in the history (agent.history_reasoning). Without it a
+#                  tool turn's assistant message is its visible text, mostly empty and dropped, so the model never
+#                  sees its earlier thinking; it generated 1257 tokens per turn against mimoagent's 689.
+#   bash -ic "python -m llmrollout -c llmrollout/configs/flashnext_two_agents_turns.yaml \
+#       --site llmrollout/configs/sites/h200_shared.yaml server.gpu=6"
+defaults: [flashnext_two_agents.yaml]
+name: flashnext_two_agents_turns
+tbagent:
+  benches:
+    - {name: nonv50, dataset: bixbench_nonv50, k: 1, max_turns: 40, judge: true, args: [--container-mem, 32g]}
+variants:
+  - {label: mimo_budget, tbagent: {harness: mimoagent, mimo_agent: default, harness_env: {TB_MIMO_TURN_NOTICES: "10,3", TB_MIMO_LAST_CALL: "1"}}}
+  - {label: ba_reasoning, tbagent: {harness: batchagent, harness_set: [agent.history_reasoning=true]}}

@@ -253,6 +253,7 @@ class TBAgentSpec:
     judge_model: str = "MiniMax-M3"
     judge_key_env: str = "MINIMAX_API_KEY"            # read from the environment, never from a file or the command line
     data_env: dict = field(default_factory=dict)      # dataset roots (TB_BIXBENCH_ROOT, BIOMNI_EVAL1_PARQUET, ...): site file
+    harness_env: dict = field(default_factory=dict)   # switches the harness copy reads from the environment (TB_MIMO_LAST_CALL, ...)
     memory: dict = field(default_factory=dict)        # {} = off; else TBMemory kwargs (memory/adapters/tallybench.py):
                                                       # router, default_system, icl_answers, icl_max_tokens, ...
 
