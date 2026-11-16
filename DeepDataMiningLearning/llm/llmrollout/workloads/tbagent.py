@@ -109,7 +109,9 @@ def void_failed(out: Path) -> dict:
 
 def run_with_memory(spec, url: str, bench: dict, goals: dict, ids: list, bench_out: Path, log: Path, env: dict) -> int:
     """run_per_task.sh with memory: the same agentic_eval call per task, `npar` at a time, each task given its cluster's
-    memory as its goal prefix when it starts, and its rollouts written back to that cluster when it ends."""
+    memory as its goal prefix when it starts, and its rollouts written back to that cluster when it ends. The write-back
+    (side calls) runs in a writer pool, so the task's slot takes the next task at once; a next task of the same group
+    waits for it in mem.prefix."""
     import hashlib
     import subprocess
     from concurrent.futures import ThreadPoolExecutor
@@ -134,10 +136,16 @@ def run_with_memory(spec, url: str, bench: dict, goals: dict, ids: list, bench_o
             rc = subprocess.run([str(c) for c in cmd], cwd=rel, env=env, stdout=f, stderr=subprocess.STDOUT).returncode
         if rc == 0:
             (tdir / ".done").touch()
+        mem.claim(task, goals[task])
+        writes.append(writer.submit(write_back, task, prefix, tdir, rc))
+        return rc
+
+    def write_back(task: str, prefix: str, tdir: Path, rc: int) -> None:
+        t0 = time.time()
         n = mem.finish(task, goals[task], prefix, sorted(tdir.glob(f"*/{task}/*/.session")))
         with open(log, "a") as f:
-            f.write(f"[memory] {task}: rc {rc}, prefix {len(prefix)} chars, {n} rollouts written back\n")
-        return rc
+            f.write(f"[memory] {task}: rc {rc}, prefix {len(prefix)} chars, {n} rollouts written back"
+                    f" in {time.time() - t0:.0f}s\n")
 
     # with groups (memory `group`), the first task of every group goes first, then the second of each, ...: in id order
     # a group's tasks start together, before any of them has written memory (nonv50, 2026-11-15: 11-14 of the 48
@@ -147,8 +155,12 @@ def run_with_memory(spec, url: str, bench: dict, goals: dict, ids: list, bench_o
         g = mem.group_of(x)
         rank[x], seen[g] = seen.get(g, 0), seen.get(g, 0) + 1
     order = sorted(ids, key=rank.get)                 # stable: id order within a rank; no groups: ids unchanged
-    with ThreadPoolExecutor(t.npar) as pool:
-        rcs = list(pool.map(one, order))
+    writes: list = []
+    with ThreadPoolExecutor(t.npar) as writer:
+        with ThreadPoolExecutor(t.npar) as pool:
+            rcs = list(pool.map(one, order))
+    for w in writes:
+        w.result()                                    # a failed write-back raises here, as it did inside the task
     mem.save(bench_out / "memory.json")
     return max(rcs, default=0)
 

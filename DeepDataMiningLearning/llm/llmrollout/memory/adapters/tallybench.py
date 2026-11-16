@@ -7,6 +7,7 @@ the same system prompt and memory text, which the server's prefix cache shares.
     mem = TBMemory(url, model, router=True, group=r"-q\\d+$")  # group: task id minus this pattern = one dataset
     prefix = mem.prefix(task_id, goal)                     # '' until a cluster has entries
     ... agentic_eval --only task_id -k K --goal-prefix-map {task_id: prefix} ...
+    mem.claim(task_id, goal)                               # then, e.g. in a writer thread:
     mem.finish(task_id, goal, prefix, session_dirs)        # one EpisodeRecord per rollout
 
 A rollout is read back from its session's rl_trajectory.jsonl (both harnesses write BatchAgent's trajectory.v2 names).
@@ -86,21 +87,46 @@ class TBMemory:
                                  system_kwargs={"icl": {"max_tokens": icl_max_tokens, "answers": icl_answers},
                                                 "state": {"answers": icl_answers}})
         self.side_max_tokens, self.side_calls, self.group = side_max_tokens, [], group
-        self.lock = threading.Lock()              # tasks run in parallel; the memory is updated one at a time
+        self.lock = threading.Condition()         # routing, the manager's bookkeeping, updates still to come
+        self.pending: dict[str, int] = {}         # cluster id -> claimed updates not yet written
+        self.cluster_locks: dict[str, threading.Lock] = {}  # a cluster takes one update at a time; clusters in parallel
 
     def group_of(self, task_id: str) -> str | None:
         return re.sub(self.group, "", task_id) if self.group else None
 
     def prefix(self, task_id: str, goal: str) -> str:
+        """The task's memory text. A task whose group has updates still to come waits for them, so it starts from its
+        siblings' state; other clusters' updates never hold it up."""
+        group = self.group_of(task_id)
         with self.lock:
-            text = self.mem.begin(task_id, goal, self.group_of(task_id))
+            cid = self.mem.groups.get(group) if group is not None else None
+            self.lock.wait_for(lambda: not self.pending.get(cid))
+            text = self.mem.begin(task_id, goal, group)
         return HEADER + text.strip() + "\n\n---\n\n" if text.strip() else ""
 
-    def finish(self, task_id: str, goal: str, prefix: str, session_dirs: list) -> int:
-        """Update the task's cluster with each rollout that left a trajectory; returns how many did."""
-        done = 0
+    def claim(self, task_id: str, goal: str) -> None:
+        """Mark an update of the task's cluster as coming (call when the task ends, before finish runs elsewhere)."""
         with self.lock:
-            icl = self.mem.cluster_of(task_id, goal).system.name == "icl"
+            cid = self.mem.cluster_of(task_id, goal).id
+            self.pending[cid] = self.pending.get(cid, 0) + 1
+            self.cluster_locks.setdefault(cid, threading.Lock())
+
+    def finish(self, task_id: str, goal: str, prefix: str, session_dirs: list) -> int:
+        """Update the task's cluster with each rollout that left a trajectory (after claim()); returns how many did.
+        The side calls hold only the cluster's lock (nonv50 v2, 2026-11-15, with one lock for every cluster and the
+        update inside the task's slot: 7.3 of 8 task slots busy, against 8.0 without memory)."""
+        with self.lock:
+            cluster = self.mem.cluster_of(task_id, goal)
+        try:
+            with self.cluster_locks[cluster.id]:
+                return self._update(task_id, goal, prefix, session_dirs, cluster.system.name == "icl")
+        finally:
+            with self.lock:
+                self.pending[cluster.id] -= 1
+                self.lock.notify_all()
+
+    def _update(self, task_id, goal, prefix, session_dirs, icl) -> int:
+        done = 0
         for sess in session_dirs:
             messages, final = read_rollout(sess)
             if not messages:
@@ -111,9 +137,9 @@ class TBMemory:
                     if m["role"] == "user" and prefix in m["content"]:
                         m["content"] = m["content"].replace(prefix, "", 1)
                         break
+            side = SideCaller(self.query, {}, max_tokens=self.side_max_tokens)
+            self.mem.end(EpisodeRecord(task_id, goal, chat, final, "", side))
             with self.lock:
-                side = SideCaller(self.query, {}, max_tokens=self.side_max_tokens)
-                self.mem.end(EpisodeRecord(task_id, goal, chat, final, "", side))
                 self.side_calls += side.log
             done += 1
         return done
