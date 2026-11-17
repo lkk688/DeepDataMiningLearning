@@ -1,0 +1,18 @@
+# BatchAgent's history (nonv50, 71 tasks x k=1, no memory), against the k=0 rollouts of flashnext_two_agents.yaml.
+# flashnext_two_agents_turns.yaml's ba_reasoning kept each turn's reasoning but not its tool calls: the history read
+# "thought, then an empty reply, then tool results", and the model copied it. Turns that ended without a tool call
+# went from 0.6 to 6.0 per rollout ("No valid tool calls" 41 -> 308), turns 18 -> 22, pass 29 -> 22/70, while
+# reasoning per turn fell from 2799 to 1187 chars.
+#   ba_history   reasoning and native tool calls both kept (agent.history_reasoning, agent.history_tool_calls; our
+#                copy of the BatchAgent v6.1 release): the history is what the model generated, as the template renders
+#                it. The context estimate counts both.
+#   bash -ic "python -m llmrollout -c llmrollout/configs/flashnext_two_agents_history.yaml \
+#       --site llmrollout/configs/sites/h200_shared.yaml server.gpu=6"
+defaults: [flashnext_two_agents.yaml]
+name: flashnext_two_agents_history
+tbagent:
+  benches:
+    - {name: nonv50, dataset: bixbench_nonv50, k: 1, max_turns: 40, judge: true, args: [--container-mem, 32g]}
+variants:
+  - {label: ba_history, tbagent: {harness: batchagent,
+                                  harness_set: [agent.history_reasoning=true, agent.history_tool_calls=true]}}
