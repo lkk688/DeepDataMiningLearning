@@ -16,7 +16,8 @@ instance they came from, so a retry of the same instance can be shown nothing fr
   state     StateMemory: the current state of one environment that later tasks keep observing (inventories,
             measurements, estimates with their evidence), rewritten by a side call after every episode
             (prompts.STATE_PROMPT); the newest version is shown. answers=False asks it to leave the episode's final
-            answer out (prompts.STATE_NO_ANSWERS), as icl's answers=False does.
+            answer out (prompts.STATE_NO_ANSWERS), as icl's answers=False does, and drops the lines that state an
+            answer anyway (drop_answer_lines).
   facts     FactMemory: environment facts written by a side call on the finished episode (prompts.FACTS_PROMPT), no
             observations, approaches or verdicts; append-only, near-duplicates dropped.
   progress  ProgressLog: progress of one long task (prompts.PROGRESS_PROMPT), for resuming it after compaction or
@@ -34,6 +35,44 @@ from .sidecall import SideCaller
 
 def est_tokens(text: str) -> int:
     return len(text) // 4 + 1
+
+
+# "ANSWER: 268", "- ANSWER: 49.7", "ANSWER GIVEN: 4", "**Answer computed: 268**", "ANSWERED: p = 0.274", "Answer to
+# bix-42-q2 question: ...", "-> ANSWER 0.0014": a value right after the colon (or the arrow). The answer format a task
+# asks for ("ends with `ANSWER: <value>`", "the literal ANSWER: line", "`ANSWER: ...`") has a placeholder, a quote,
+# "line" or "..." there.
+ANSWER_LINE = re.compile(
+    r"(?i)(?:\b(?:final\s+)?answer(?:ed)?(?:\s+(?:given|submitted|reported|delivered|computed|established|found|used))?"
+    r"(?:\s+to\s+[\w-]+(?:\s+question)?)?\s*(?:\([^)]{0,40}\))?\**\s*[:=]|(?:->|→)\s*answer\w*)\s*\**\s*"
+    r"(?=[^\s<`'\"])(?!lines?\b|\.\.\.|…)")
+# Other wordings ("answered **8.10e-194**", "[chosen answer, p≈0.387]") are caught by the episode's own answer appearing
+# beside one of these words.
+ANSWER_WORD = re.compile(r"(?i)\b(?:answer\w*|submit\w*|deliver\w*|report\w*|chosen|finish_task)\b")
+
+
+def answer_of(final: str) -> str:
+    """The value of the last "ANSWER: <value>" line of an episode's final text ('' when there is none)."""
+    vals = re.findall(r"(?im)^\W*ANSWER\W*:\s*(.+?)[\s*`'\"]*$", final or "")
+    return vals[-1] if vals else ""
+
+
+def drop_answer_lines(text: str, answer: str = "", long: int = 300) -> str:
+    """text without what states an answer: the line, or in a line over `long` chars only the sentence. A statement is
+    ANSWER_LINE, or `answer` (the episode's own, answer_of) beside ANSWER_WORD. With STATE_NO_ANSWERS in the prompt, the
+    states of tallybench nonv50's memory runs (2026-11-15..17) still held 209 ANSWER_LINE lines in 16K ("ANSWER GIVEN:
+    2097", "Task finished via finish_task; final answer line was ...") and 77 in other wordings."""
+    norm = lambda s: s.casefold().replace("_", " ")
+    value = re.compile(r"(?<![\w.])" + re.escape(norm(answer)) + r"(?!\w)") if answer.strip() else None
+
+    def states(s):
+        return ANSWER_LINE.search(s) or (value and value.search(norm(s)) and ANSWER_WORD.search(s))
+    out = []
+    for line in text.splitlines():
+        if not states(line):
+            out.append(line)
+        elif len(line) > long:
+            out.append(" ".join(s for s in re.split(r"(?<=[.;])\s+", line) if not states(s)))
+    return "\n".join(out)
 
 
 def shared_prefix(texts: list, min_chars: int = 200) -> str:
@@ -181,8 +220,9 @@ class StateMemory(MemorySystem):
             return
         prompt = prompts.STATE_PROMPT + ("" if self.answers else prompts.STATE_NO_ANSWERS)
         res = record.side.ask(record.messages, prompt, tag="state", max_tokens=3072)
-        if res.text.strip():                         # a failed write keeps the previous state
-            self.entries.append(Entry(record.instance_id, res.text.strip()))
+        text = res.text if self.answers else drop_answer_lines(res.text, answer_of(record.final))
+        if text.strip():                             # a failed write keeps the previous state
+            self.entries.append(Entry(record.instance_id, text.strip()))
 
     def read(self, task, exclude=None):
         e = next((e for e in reversed(self.entries) if exclude is None or e.instance_id != exclude), None)

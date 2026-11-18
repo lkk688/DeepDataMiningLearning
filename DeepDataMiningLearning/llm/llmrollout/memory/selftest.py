@@ -93,6 +93,20 @@ def main():
     m7.end(EpisodeRecord("s2", "scan 2", side=SideCaller(fake_query(["tx 30.5 MHz seen 2x; tx 80 MHz seen 1x"]))))
     m7.end(EpisodeRecord("s3", "scan 3", side=SideCaller(fake_query([""]))))
     assert "seen 2x" in m7.begin("s4", "scan 4") and "seen 1x" in m7.begin("s2", "scan 2")
+    # state, answers=False: a line stating an answer is dropped, the answer format a task asks for is kept
+    m7b = MemoryManager(default_system="state", system_kwargs={"state": {"answers": False}})
+    m7b.end(EpisodeRecord("s1", "q1", final="DE genes counted.\n\nANSWER: Dentate_gyrus", side=SideCaller(fake_query([
+        "- counts: 5828 genes\n- ANSWER: 49.7\n"
+        "TASK: q1 - how many? ANSWER: 268\n- final answer: 0.0002\n- ends with `ANSWER: <value>`; that `ANSWER:` line\n"
+        "- the literal ANSWER: line is required; call it with `ANSWER: ...`\n"
+        "- " + "x" * 300 + ". DESeq2 found 4328 at padj<0.05. Submitted ANSWER: 247; the fit took 40 s.\n"
+        "- tissue with most DE genes -> dentate gyrus, delivered via finish_task\n- dentate gyrus has 18 samples\n"
+        "- Answer delivered: 0.043\n**Answer computed: 3268**\n- ANSWERED: p = 0.274\n- padj 0.0014 -> ANSWER 0.0015\n"
+        "- Answer to bix-42-q2 question: right-skewed\n- Answer format: one line; ANSWER LINE REQUIRED"]))))
+    s = m7b.begin("s2", "q2")
+    assert "5828 genes" in s and "<value>" in s and "`ANSWER:` line" in s and "literal ANSWER: line" in s
+    assert "4328" in s and "40 s" in s and "has 18 samples" in s and "Answer format" in s
+    assert not any(x in s for x in ("49.7", "268", "0.0002", "247", "most DE genes", "0.043", "0.274", "0.0015", "skewed"))
     # facts: near-duplicates (same words, a different source note) are dropped too
     m8 = MemoryManager(default_system="facts")
     m8.end(EpisodeRecord("f1", "t", side=SideCaller(fake_query(["- The band spans 0.0 to 168.0 MHz. (Observed in scan 1)"]))))
