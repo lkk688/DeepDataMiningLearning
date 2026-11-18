@@ -1,0 +1,16 @@
+# flashnext_two_agents_stack.yaml again with two fixes (nonv50, 71 tasks x k=1):
+#   - memory state with answers=False drops the lines that state an answer (memory/systems.py drop_answer_lines): the
+#     stack run's states still carried siblings' answers ("ANSWER GIVEN: 2097") despite STATE_NO_ANSWERS
+#   - BatchAgent: a sleep of 10 s or more in a sandbox command ends once no other process runs (AGENT_BASH_SLEEP_WAKE,
+#     our copy's tools/local_tools.py): the stack run spent 0.80 h of 2.51 h tool time in fixed sleeps after
+#     backgrounded R jobs. mimoagent's bash (300 s timeout) does not go through it.
+#   bash -ic "python -m llmrollout -c llmrollout/configs/flashnext_two_agents_stack_v2.yaml \
+#       --site llmrollout/configs/sites/h200_shared.yaml server.gpu=6"
+defaults: [flashnext_two_agents_stack.yaml]
+name: flashnext_two_agents_stack_v2
+variants:
+  - {label: ba_hist_mem, tbagent: {harness: batchagent,
+                                   harness_set: [agent.history_reasoning=true, agent.history_tool_calls=true],
+                                   harness_env: {AGENT_BASH_SLEEP_WAKE: "1"}}}
+  - {label: mimo_budget_mem, tbagent: {harness: mimoagent, mimo_agent: default,
+                                       harness_env: {TB_MIMO_TURN_NOTICES: "10,3", TB_MIMO_LAST_CALL: "1"}}}
