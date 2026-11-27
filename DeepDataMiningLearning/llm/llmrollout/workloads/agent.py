@@ -88,6 +88,7 @@ def start_gate(spec, url: str, out: Path):
     cmd = [client_python(spec), "-I", PKG / "gate.py", "--upstream", url, "--port", g.port, "--start", g.start,
            "--lo", g.lo, "--hi", g.hi, "--live-s", g.live_s, "--tick-s", g.tick_s, "--signal", g.signal,
            "--max-loss", g.max_loss, "--min-hit", g.min_hit,
+           "--policy", g.policy, "--alpha", g.alpha, "--ctx", g.ctx, "--kv-pool", g.kv_pool,
            "--log", out / f"gate.{spec.label}.log"]
     proc = subprocess.Popen([str(c) for c in cmd], stdout=open(out / f"gate.{spec.label}.err", "w"),
                             stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)

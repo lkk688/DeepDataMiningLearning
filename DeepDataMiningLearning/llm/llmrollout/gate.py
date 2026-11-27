@@ -22,6 +22,14 @@ Signals (--signal):
   hit              the server's overall prefix-cache hit rate (/metrics) below --min-hit halves L. Cold first turns
                    lower it too, so it over-throttles; kept for servers that cannot report per-request reuse.
 
+Policies (--policy):
+  kv (recommended)  a fixed bound L = alpha x KV pool / expected episode context, re-evaluated every tick. The pool is
+                    --kv-pool or the server's max_total_num_tokens (/get_server_info); the context is --ctx or, once
+                    --min-eps episodes have ended, the mean of their largest prompt + completion. In the trace-driven
+                    simulator (analysis/kvsim, calibrated on Flash-Next / H200 logs) this cap with an LPM server matched
+                    or beat AIMD in throughput at a third of the turn latency; AIMD oscillated on an FCFS server.
+  aimd              the AIMD bound above, on --signal.
+
 Episodes are keyed by a hash of their first two messages (system prompt and task), or an X-Episode-Id header. The
 branches of one failure state share both messages, so they are one group: admitted together, and counted once.
 
@@ -63,6 +71,8 @@ class Gate:
         self.prev = None             # hit signal: (prompt_tokens_total, cached_tokens_total) at the previous tick
         self.seen = {}               # reuse signal: episode -> {message-list length: {digest: prompt + completion tokens}}
         self.reusable = self.lost = 0   # reuse signal, this tick
+        self.ctx = {}                # kv policy: episode -> largest prompt + completion seen
+        self.pool = a.kv_pool or None
 
     def expected(self, ep, messages) -> int:
         """Tokens this request could have reused: the longest earlier request of the episode whose messages it extends."""
@@ -76,6 +86,7 @@ class Gate:
         if not usage:
             return
         prompt, completion = usage.get("prompt_tokens") or 0, usage.get("completion_tokens") or 0
+        self.ctx[ep] = max(self.ctx.get(ep, 0), prompt + completion)
         cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
         if expected and cached is not None:
             expected = min(expected, prompt)
@@ -123,9 +134,51 @@ class Gate:
         val = lambda name: sum(float(l.rsplit(" ", 1)[1]) for l in text.splitlines() if l.startswith(name + "{"))
         return val("sglang:prompt_tokens_total"), val("sglang:cached_tokens_total")
 
+    async def kv_pool(self, session):
+        """max_total_num_tokens from SGLang's /get_server_info (searched anywhere in the reply)."""
+        def find(x):
+            if isinstance(x, dict):
+                if isinstance(x.get("max_total_num_tokens"), int):
+                    return x["max_total_num_tokens"]
+                x = list(x.values())
+            if isinstance(x, list):
+                for v in x:
+                    n = find(v)
+                    if n:
+                        return n
+            return None
+        async with session.get(self.a.upstream + "/get_server_info") as r:
+            return find(await r.json(content_type=None))
+
+    def kv_limit(self):
+        """alpha x pool / expected context, or None while the context is not known yet."""
+        now = time.monotonic()
+        ended = [c for e, c in self.ctx.items() if e not in self.live(now)]
+        ctx = self.a.ctx or (sum(ended) / len(ended) if len(ended) >= self.a.min_eps else None)
+        if not (ctx and self.pool):
+            return None, ctx
+        return max(self.a.lo, min(self.a.hi, int(self.a.alpha * self.pool / ctx))), ctx
+
     async def tick(self, session, log):
         while True:
             await asyncio.sleep(self.a.tick_s)
+            if self.a.policy == "kv":
+                if not self.pool:
+                    try:
+                        self.pool = await self.kv_pool(session)
+                    except Exception as e:
+                        print(json.dumps({"t": round(time.time()), "server_info_error": str(e)[:100]}), file=log, flush=True)
+                async with self.cond:
+                    old = self.limit
+                    lim, ctx = self.kv_limit()
+                    if lim:
+                        self.limit = lim
+                    self.cond.notify_all()
+                    live = len(self.live(time.monotonic()))
+                print(json.dumps({"t": round(time.time()), "limit": self.limit, "prev_limit": old, "live": live,
+                                  "waiting": self.waiting, "pool": self.pool, "ctx": None if ctx is None else round(ctx)}),
+                      file=log, flush=True)
+                continue
             signal, bad = None, False
             if self.a.signal == "reuse":
                 if self.reusable >= self.a.min_tokens:
@@ -167,6 +220,11 @@ async def main():
     ap.add_argument("--max-loss", type=float, default=0.25, help="reuse: lost / reusable above this halves L")
     ap.add_argument("--min-hit", type=float, default=0.7, help="hit: a prefix-cache hit rate below this halves L")
     ap.add_argument("--min-tokens", type=int, default=20000, help="tokens a tick needs before its signal counts")
+    ap.add_argument("--policy", choices=("kv", "aimd"), default="aimd")
+    ap.add_argument("--alpha", type=float, default=1.0, help="kv: share of the KV pool the live episodes may expect")
+    ap.add_argument("--ctx", type=float, default=0, help="kv: expected episode context in tokens (0 = learn it)")
+    ap.add_argument("--kv-pool", type=int, default=0, help="kv: KV pool in tokens (0 = ask the server)")
+    ap.add_argument("--min-eps", type=int, default=5, help="kv: ended episodes before the learned context is used")
     ap.add_argument("--log", default="gate.log")
     a = ap.parse_args()
     gate, log = Gate(a), open(a.log, "a")

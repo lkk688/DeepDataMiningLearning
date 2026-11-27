@@ -157,6 +157,10 @@ class GateSpec:
                                                       # | hit: overall prefix-cache hit rate (cold first turns lower it)
     max_loss: float = 0.25                            # reuse: lost / reusable above this halves L
     min_hit: float = 0.7                              # hit: hit rate below this halves L
+    policy: str = "aimd"                              # kv: L = alpha x KV pool / expected context (analysis/kvsim) | aimd
+    alpha: float = 1.0                                # kv: share of the KV pool the live episodes may expect
+    ctx: float = 0                                    # kv: expected episode context in tokens (0 = learn from ended episodes)
+    kv_pool: int = 0                                  # kv: KV pool in tokens (0 = the server's max_total_num_tokens)
 
 
 @dataclass
@@ -353,6 +357,8 @@ def validate(spec: Spec) -> None:
         raise ValueError("engine sglang loads a local folder: set model.path to the checkpoint folder")
     if spec.gate.signal not in ("reuse", "hit"):
         raise ValueError("gate.signal is reuse | hit")
+    if spec.gate.policy not in ("kv", "aimd"):
+        raise ValueError("gate.policy is kv | aimd")
     if spec.gate.enabled and spec.gate.signal == "reuse" and not s.cache_report:
         raise ValueError("gate.signal reuse needs server.cache_report")
     if s.docker.gpus not in ("uuid", "all") or s.docker.network not in ("", "host"):
