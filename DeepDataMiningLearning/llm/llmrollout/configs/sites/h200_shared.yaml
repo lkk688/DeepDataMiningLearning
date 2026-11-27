@@ -10,7 +10,7 @@ paths:
 server:
   docker: {gpus: uuid}                       # vLLM container: --gpus device=<uuid of server.gpu>, port on 127.0.0.1
 tbagent:                                     # workload tbagent: our copy of tallybench's release, the datasets' roots
-  release: /data0/Developer/agentrl/batchagent_v61
+  release: ~/llmrollout/batchagent_v61       # our code lives in the home directory; /data0 is a shared disk
   data_env:
     TB_BIXBENCH_ROOT: /data0/Developer/bixbench
     BIOMNI_EVAL1_PARQUET: /data0/Developer/biomni_eval1/biomni_eval1.parquet
