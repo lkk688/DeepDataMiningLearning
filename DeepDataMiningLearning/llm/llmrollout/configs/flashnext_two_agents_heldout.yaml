@@ -1,0 +1,29 @@
+# Held-out test of the two-agent settings chosen on the dev set (bixbench_nonv50): tallybench's test sets V50 (50
+# questions on 32 capsules, judged) and Eval1 (biomni1: 433 tasks of 10 types; 10 per type here, graded by the dataset).
+# Each harness as released against its final settings (flashnext_two_agents_stack_v2.yaml):
+#   ba_orig / mimo_orig     the harness as released, no memory
+#   ba_final                reasoning and tool calls in its history, sleep wake-up, memory v2 with the answer filter
+#   mimo_final              turn budget, memory v2 with the answer filter
+# Memory groups: "-q?\d+$" strips BixBench's -q<n> (one cluster per capsule) and Eval1's -<n> (one per task type). V50
+# has few questions per capsule and Eval1's tasks of a type share a format but not their data, so both test where
+# same-environment memory stops paying. Tasks and trajectories serve system research only, never training or tuning.
+# About 7 GPU-hours on one H200 (dev-set rollout times; V50 k=2 ~ 3.5 h, Eval1 100 x k=1 ~ 3.5 h).
+#   bash -ic "python -m llmrollout -c llmrollout/configs/flashnext_two_agents_heldout.yaml \
+#       --site llmrollout/configs/sites/h200_shared.yaml server.gpu=<free GPU>"     # bash -ic: the judge key
+# Smoke first: tbagent.benches.0.n=2 tbagent.benches.0.k=1 tbagent.benches.1.per=1
+defaults: [flashnext_two_agents.yaml]
+name: flashnext_two_agents_heldout
+tbagent:
+  benches:
+    - {name: v50, dataset: bixbench_v50, k: 2, max_turns: 40, judge: true, args: [--container-mem, 32g]}
+    - {name: eval1, dataset: biomni1, per: 10, k: 1, max_turns: 40, judge: false, args: [--container-mem, 24g, --variant, lake]}
+variants:
+  - {label: ba_orig, tbagent: {harness: batchagent}}
+  - {label: ba_final, tbagent: {harness: batchagent,
+                                harness_set: [agent.history_reasoning=true, agent.history_tool_calls=true],
+                                harness_env: {AGENT_BASH_SLEEP_WAKE: "1"},
+                                memory: {router: true, icl_answers: false, group: "-q?\\d+$"}}}
+  - {label: mimo_orig, tbagent: {harness: mimoagent, mimo_agent: default}}
+  - {label: mimo_final, tbagent: {harness: mimoagent, mimo_agent: default,
+                                  harness_env: {TB_MIMO_TURN_NOTICES: "10,3", TB_MIMO_LAST_CALL: "1"},
+                                  memory: {router: true, icl_answers: false, group: "-q?\\d+$"}}}
