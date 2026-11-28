@@ -9,7 +9,7 @@ are written, so the same workload compares engines and platforms (H200, Jetson T
 
 python agent_replay.py --url http://127.0.0.1:8000/v1 --model M --trace trace.jsonl --episodes 4 --out replay.jsonl
 """
-import argparse, asyncio, json, random, time
+import argparse, asyncio, json, os, random, time
 
 import aiohttp
 
@@ -44,7 +44,20 @@ def load(path, max_episodes, max_turns, len_scale, max_ctx):
     return eps
 
 
-async def one_request(session, a, messages, max_tokens):
+async def one_request(session, a, messages, max_tokens, tries=3):
+    """One turn; a dropped connection is retried (recorded as `retries`), since shared servers and gateways drop some."""
+    for k in range(tries):
+        try:
+            r = await _request(session, a, messages, max_tokens)
+            r["retries"] = k
+            return r
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            if k == tries - 1:
+                return dict(error=f"{type(e).__name__}: {e}"[:200], latency=0.0, retries=k)
+            await asyncio.sleep(2 * (k + 1))
+
+
+async def _request(session, a, messages, max_tokens):
     body = {"model": a.model, "messages": messages, "max_tokens": max_tokens, "temperature": a.temperature,
             "stream": True, "stream_options": {"include_usage": True}}
     if a.ignore_eos:
@@ -64,7 +77,7 @@ async def one_request(session, a, messages, max_tokens):
                 usage = ev["usage"]
             for ch in ev.get("choices") or []:
                 delta = ch.get("delta") or {}
-                piece = (delta.get("content") or "") + (delta.get("reasoning_content") or "")
+                piece = (delta.get("content") or "") + (delta.get("reasoning_content") or delta.get("reasoning") or "")
                 if piece:
                     if ttft is None:
                         ttft = time.time() - t0
@@ -109,12 +122,15 @@ async def main():
     ap.add_argument("--tool-scale", type=float, default=1.0); ap.add_argument("--temperature", type=float, default=0.7)
     ap.add_argument("--ignore-eos", action="store_true"); ap.add_argument("--no-think", action="store_true")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--api-key-env", default="", help="environment variable holding the API key (never on the command line)")
     ap.add_argument("--system", default="You are a data-analysis agent. Continue the analysis.")
     a = ap.parse_args()
     eps = load(a.trace, a.max_episodes, a.max_turns, a.len_scale, a.max_ctx)
     sem = asyncio.Semaphore(a.episodes)
     t0 = time.time()
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None)) as session:
+    key = os.environ.get(a.api_key_env, "") if a.api_key_env else ""
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None), headers=headers) as session:
         with open(a.out, "w") as out:
             await asyncio.gather(*(episode(e, i, a, session, sem, out, t0) for i, e in enumerate(eps)))
     rows = [json.loads(l) for l in open(a.out)]
